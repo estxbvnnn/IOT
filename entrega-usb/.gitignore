@@ -4,3 +4,7 @@ pi/entrega.env
 pi/secrets/
 clave_privada*.h
 *.pem
+# Binarios compilados: llevan la clave privada de la placa embebida
+multigrupo/bin/
+*.bin
+*.elf
