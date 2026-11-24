@@ -14,6 +14,7 @@ import http from 'node:http'
 import { FRAME_MAX_BYTES } from '../../src/lib/ingest/schema'
 import { parseFrame } from '../../src/lib/ingest/normalize'
 import { type IngestInput, type IngestResult, type RouteInfo, parseBearer } from '../../src/lib/services/ingest'
+import type { Eventos } from './eventos'
 
 export type IngestFn = (input: IngestInput) => Promise<IngestResult>
 
@@ -26,6 +27,10 @@ export interface GatewayOptions {
   abierto?: boolean
   now?: () => number
   log?: (msg: string) => void
+  /** Registro de eventos por nodo (conectado, desconectado, reenviada, orden…). Ver eventos.ts. */
+  eventos?: Eventos
+  /** Líneas de registro que mandan otros programas de la cadena (el puente USB del PC) por POST /evento. */
+  onEvento?: (fuente: 'puente', linea: string) => void
 }
 
 const json = (res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
@@ -48,9 +53,10 @@ export class Gateway {
   lastFrameAt: number | null = null
   /** Resultado de la última escritura en la base: false = la base local no respondió. */
   lastDbOk: boolean | null = null
+  private ultimoAvisoBase = 0
 
   constructor(opts: GatewayOptions) {
-    this.o = { now: () => Date.now(), log: () => undefined, abierto: false, ...opts }
+    this.o = { now: () => Date.now(), log: () => undefined, abierto: false, eventos: undefined, onEvento: undefined, ...opts } as Required<GatewayOptions>
   }
 
   /**
@@ -61,31 +67,44 @@ export class Gateway {
   relay: RelayFn | null = null
 
   async ingestFrame(authorization: string | null, raw: string | null, ip: string | null, route?: RouteInfo): Promise<FrameReply> {
+    const quien = route?.device ?? (route?.transport === 'http' && ip ? `http:${ip}` : 'nodo-desconocido')
     const token = parseBearer(authorization, this.o.abierto)
-    if (!token) return { status: 401, body: { ok: false, error: 'unauthorized' } }
-    if (raw === null) return { status: 413, body: { ok: false, error: 'too_large' } }
+    if (!token) { this.o.eventos?.rechazo(quien, 401, 'falta el token o no es válido'); return { status: 401, body: { ok: false, error: 'unauthorized' } } }
+    if (raw === null) { this.o.eventos?.rechazo(quien, 413, 'trama demasiado grande'); return { status: 413, body: { ok: false, error: 'too_large' } } }
     let parsedJson: unknown
     try {
       parsedJson = JSON.parse(raw)
     } catch {
+      this.o.eventos?.rechazo(quien, 400, 'la trama no es JSON válido')
       return { status: 400, body: { ok: false, error: 'invalid', detalle: ['JSON inválido'] } }
     }
     const parsed = parseFrame(parsedJson)
-    if (!parsed.ok) return { status: 400, body: { ok: false, error: 'invalid', detalle: parsed.detalle } }
+    if (!parsed.ok) { this.o.eventos?.rechazo(quien, 400, `trama inválida: ${parsed.detalle.slice(0, 2).join('; ')}`); return { status: 400, body: { ok: false, error: 'invalid', detalle: parsed.detalle } } }
 
     let result: IngestResult
     try {
       // skipSweep: el barrido de «nodo sin conexión» corre aparte, con su propio reloj (ver gateway.ts).
       result = await this.o.ingest({ authorization: authorization!, rawBody: raw, ip, now: new Date(this.o.now()), skipSweep: true, route, abierto: this.o.abierto })
     } catch (e) {
+      // Se avisa al caer y luego 1 vez cada 30 s mientras siga igual (con muchos nodos, uno por trama llenaría el registro).
+      const ahoraMs = this.o.now()
+      if (this.lastDbOk !== false || ahoraMs - this.ultimoAvisoBase >= 30_000) {
+        this.ultimoAvisoBase = ahoraMs
+        this.o.log(`BASE_NO_RESPONDE ${(e as Error).message} · la base PostgreSQL de la Pi no contesta (¿contenedor «postgres» detenido o reiniciando? mire: docker compose ps postgres). Las tramas se rechazan con 503 y los nodos reintentan.`)
+      }
       this.lastDbOk = false
-      this.o.log(`BASE: no responde (${(e as Error).message})`)
       return { status: 503, body: { ok: false, error: 'server' } }
     }
+    if (this.lastDbOk === false) this.o.log('BASE_RESTABLECIDA la base PostgreSQL vuelve a responder')
     this.lastDbOk = true
     if (result.status === 200) {
       this.accepted++
       this.lastFrameAt = this.o.now()
+      const b = result.body as { cfg?: { ver?: number }; ordenes?: { id: string; tipo: string; dur_s?: number; vence_s?: number }[] }
+      this.o.eventos?.trama({ id: quien, via: route?.via, saltos: route?.hops, cfgVer: b.cfg?.ver, ordenes: b.ordenes, acks: parsed.frame.acks })
+    } else {
+      const err = (result.body as { error?: string }).error ?? 'sin detalle'
+      this.o.eventos?.rechazo(quien, result.status, err === 'unauthorized' ? 'token desconocido o nodo no registrado' : err === 'rate_limited' ? 'el nodo manda más seguido del mínimo permitido; se ignora esa trama (no es grave)' : err)
     }
     return { status: result.status, body: result.body, retryAfterS: result.status === 429 ? result.retryAfterS : undefined }
   }
@@ -134,11 +153,23 @@ export class Gateway {
     res.end(reply)
   }
 
+  /** POST /evento {fuente:'puente', linea}: el puente del PC cuenta aquí lo que ve, para que salga en la página «Sistema». Solo texto de registro. */
+  private async onEvento(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const body = await this.readBody(req)
+    if (body === null) return json(res, 413, { ok: false, error: 'too_large' })
+    try {
+      const j = JSON.parse(body) as { fuente?: unknown; linea?: unknown }
+      if (j.fuente === 'puente' && typeof j.linea === 'string' && j.linea.trim()) this.o.onEvento?.('puente', j.linea.slice(0, 600))
+    } catch { /* se ignora: es solo registro */ }
+    return json(res, 200, { ok: true })
+  }
+
   server(): http.Server {
     return http.createServer((req, res) => {
       const url = (req.url ?? '').split('?')[0]
       const run = async () => {
         if (req.method === 'POST' && url === '/api/ingest') return this.onIngest(req, res)
+        if (req.method === 'POST' && url === '/evento') return this.onEvento(req, res)
         const rel = req.method === 'POST' ? /^\/relay\/([A-Za-z0-9_-]{1,40})$/.exec(url ?? '') : null
         if (rel) return this.onRelay(req, res, rel[1]!)
         if (req.method === 'GET' && url === '/api/health') {

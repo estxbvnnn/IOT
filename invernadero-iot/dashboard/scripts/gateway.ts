@@ -20,23 +20,28 @@
  */
 import { alertsSweep } from './lib/gateway-sweep'
 import { Gateway } from './lib/gateway-core'
+import { Eventos } from './lib/eventos'
 import { crearProcesador, startMqtt } from './lib/gateway-mqtt'
 import fs from 'node:fs'
 import { createHash, createPrivateKey, createPublicKey } from 'node:crypto'
 import { type Politica, bytesRsa, claveDesdeHex } from './lib/mqtt-crypto'
 import { appDb } from './lib/scriptenv'
+import { RegistroSistema } from './lib/sistema-eventos'
 import { handleIngest } from '../src/lib/services/ingest'
 
 const stamp = () => new Date().toISOString().replace('T', ' ').slice(0, 19)
-const log = (m: string) => console.log(`[${stamp()}] ${m}`)
+const registro = new RegistroSistema()   // guarda cada línea en iot.system_events para la página «Sistema»
+const log = (m: string) => { console.log(`[${stamp()}] ${m}`); registro.linea('pasarela', m) }
 
 const port = Number(process.env.GATEWAY_PORT ?? 3100)
 
 const db = appDb(4)
+registro.conectar(db)
 // MODO DE PRUEBAS: ACEPTAR_NODOS_NUEVOS=1 -> la credencial puede ser cualquier identificador («GRUPO-A») y los nodos nuevos se dan de alta solos.
 const abierto = ['1', 'true', 'si', 'sí'].includes((process.env.ACEPTAR_NODOS_NUEVOS ?? '').trim().toLowerCase())
 if (abierto) log('MODO ABIERTO (pruebas): se aceptan nodos con cualquier identificador y se dan de alta solos. NO usar en producción.')
-const gw = new Gateway({ ingest: (input) => handleIngest(db, input), log, abierto })
+const eventos = new Eventos({ log })
+const gw = new Gateway({ ingest: (input) => handleIngest(db, input), log, abierto, eventos, onEvento: (fuente, linea) => registro.linea(fuente, linea) })
 
 const server = gw.server()
 server.listen(port, '0.0.0.0', () => log(`Pasarela escuchando en el puerto ${port} · base local ${process.env.DATABASE_HOST ?? '?'}`))
@@ -58,7 +63,7 @@ if (process.env.MQTT_URL) {
 
 // Malla ESP-NOW: los nodos suben (ellos mismos o un vecino en su nombre) la MISMA carga que irá por MQTT con POST /relay/<id>.
 // Funciona sin Mosquitto; se descifra con la misma política y las mismas claves.
-const procesarRelay = crearProcesador(gw, { aesKey, rsaPrivada, politica, log })
+const procesarRelay = crearProcesador(gw, { aesKey, rsaPrivada, politica, log, evento: (e) => registro.push(e) })
 gw.relay = async (id, body, route) => {
   const r = await procesarRelay(`invernadero/${id}/tx`, body, route)
   return r ? r.text : null
@@ -66,11 +71,14 @@ gw.relay = async (id, body, route) => {
 log(`RELAY: POST /relay/<id> listo (cifrado ${politica}${rsaPrivada ? ' · RSA' : ''}${aesKey ? ' · AES' : ''})`)
 
 const mqttLink = process.env.MQTT_URL
-  ? startMqtt(gw, { url: process.env.MQTT_URL, username: process.env.MQTT_USER, password: process.env.MQTT_PASS, aesKey, rsaPrivada, politica, log })
+  ? startMqtt(gw, { url: process.env.MQTT_URL, username: process.env.MQTT_USER, password: process.env.MQTT_PASS, aesKey, rsaPrivada, politica, log, evento: (e) => registro.push(e) })
   : null
 
 // «Nodo sin conexión»: debe detectarse aunque no llegue ninguna trama (con su propio límite interno de 1 vez cada 20 s).
-const sweepTimer = setInterval(() => void alertsSweep(db).catch((e: Error) => log(`BARRIDO: ${e.message}`)), 20_000)
+const sweepTimer = setInterval(() => {
+  eventos.barrido()
+  void alertsSweep(db).catch((e: Error) => log(`BARRIDO: ${e.message}`))
+}, 20_000)
 
 let closing = false
 async function shutdown(): Promise<void> {
@@ -80,6 +88,7 @@ async function shutdown(): Promise<void> {
   log('Cerrando…')
   server.close()
   await mqttLink?.close()
+  await registro.cerrar()
   await db.end({ timeout: 3 }).catch(() => undefined)
   process.exit(0)
 }

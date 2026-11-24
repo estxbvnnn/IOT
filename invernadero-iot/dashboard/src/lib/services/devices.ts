@@ -19,12 +19,12 @@ export async function listDevices(db: Db, actor: Actor, now = new Date()): Promi
     db<{
       id: number; kind: 'greenhouse' | 'mast'; label: string; code: string | null; gh_archived: boolean; enabled: boolean
       token_prefix: string; token_rotated_at: Date; fw_version: string | null; ts: Date | null; rssi: number | null
-      snr: number | null; uptime_s: number | null; faults: string[] | null; interval_s: number | null
+      snr: number | null; uptime_s: number | null; faults: string[] | null; interval_s: number | null; created_at: Date
       transport: 'mqtt' | 'http' | 'espnow' | null; via: string | null; hops: number | null; raw: Record<string, unknown> | null
     }[]>`
       select n.id, n.kind, n.label, g.code, (g.archived_at is not null) as gh_archived, n.enabled, n.token_prefix,
              n.token_rotated_at, s.fw_version, s.ts, s.rssi, s.snr, s.uptime_s, s.faults, t.interval_s,
-             s.transport, s.via, s.hops, s.raw
+             s.transport, s.via, s.hops, s.raw, n.created_at
         from iot.nodes n
         left join iot.greenhouses g on g.id = n.greenhouse_id
         left join iot.node_state s on s.node_id = n.id
@@ -46,9 +46,11 @@ export async function listDevices(db: Db, actor: Actor, now = new Date()): Promi
   const bucketMs = 15 * 60_000
   const firstBucket = Math.floor(since6.getTime() / bucketMs) * bucketMs
   return nodes.map((n) => {
-    const intervalS = n.kind === 'mast' ? MAST_INTERVAL_S : (n.interval_s ?? 300)
+    const intervalS = n.kind === 'mast' ? MAST_INTERVAL_S : (n.interval_s ?? 30)
     const ageS = n.ts ? Math.max(0, Math.round((now.getTime() - n.ts.getTime()) / 1000)) : null
-    const expected24h = Math.round((24 * 3600) / intervalS)
+    // Un nodo nuevo no puede haber mandado tramas de horas en que aún no existía: se espera solo lo que lleva dado de alta (tope: 24 h).
+    const windowS = Math.min(24 * 3600, Math.max(intervalS, Math.round((now.getTime() - n.created_at.getTime()) / 1000)))
+    const expected24h = Math.max(1, Math.round(windowS / intervalS))
     const frames24h = countBy.get(n.id) ?? 0
     const buckets = sparkBy.get(n.id)
     return {

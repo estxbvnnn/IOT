@@ -1,0 +1,10 @@
+{
+  "name": "florasense-receptor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Lambda: recibe lotes cifrados de la Raspberry Pi y los guarda en RDS PostgreSQL",
+  "dependencies": {
+    "pg": "^8.13.0"
+  }
+}

@@ -1,0 +1,935 @@
+/* =====================================================================
+   MALLA ESP-NOW  -  mismo sketch para todas las placas (ESP8266, NodeMCU); el rol se elige con PERFIL
+
+   Es el diagrama del proyecto: los invernaderos (nodos) forman una malla por radio, un CONCENTRADOR la une por USB con la
+   Raspberry Pi (o el PC que la simula), y solo la Pi habla con la nube (servicio «uplink», cada 5 s). Ninguna placa toca la nube.
+
+     nodo (PERFIL 0) ──ESP-NOW──► nodo vecino ──ESP-NOW──► CONCENTRADOR (PERFIL 1) ──USB──► puente ──/relay──► pasarela (Pi/PC)
+          ▲                      (retransmite, TTL-1)                                                                │
+          └──────────── respuesta cifrada con la clave de un solo uso (vuelve por inundacion) ◄──────────────────────┘
+
+   Cada nodo manda sus datos CIFRADOS (RSA-2048 + AES-256-GCM, solo la pasarela puede abrirlos). Los relevos y el concentrador NO
+   abren nada. La identidad del nodo es MI_ID, que va dentro del mensaje cifrado. Los nodos NO llevan clave privada: solo la clave
+   PUBLICA del servidor. Con PERFIL 2 (respaldo) un nodo con WiFi tambien puede subir por HTTP a la pasarela.
+
+   PASOS
+     1) Placa NodeMCU 1.0 con el core "esp8266 by ESP8266 Community" 3.1.2. No hay que instalar bibliotecas.
+     2) Clave del servidor (el PC/Pi): su par RSA-2048; aqui va solo la PUBLICA:
+          node pegar-claves.mjs malla_espnow.ino --socio publica-del-servidor.pem
+     3) NO hace falta token: el nodo se identifica con MI_ID (vacio = "nodo-<id de la placa>", unico y automatico, asi el MISMO sketch
+        sirve para todas las placas). La pasarela en modo de pruebas (ACEPTAR_NODOS_NUEVOS=1) da de alta cada identificador nuevo.
+     4) Elija PERFIL (0 = nodo, 1 = concentrador) y suba. CANAL debe ser el MISMO en todas las placas. Los perfiles 0 y 1 no usan WiFi.
+        Concentrador: conectelo por USB a la Pi/PC y ejecute `npm run puente -- <puerto>` (dashboard/). El Monitor Serie (115200)
+        muestra todo, pero el puerto no se comparte con el puente.
+     5) Solo PERFIL 2 (nodo con WiFi): config_local.h con WIFI_SSID, WIFI_PASS y GATEWAY_HOST. Con WiFi, ESP-NOW usa el canal del
+        router; un nodo que no consigue conectar busca el router por su nombre y usa SU canal (si no lo ve, CANAL).
+   ===================================================================== */
+#include <Arduino.h>
+#include <ESP8266WiFi.h>
+#include <ESP8266HTTPClient.h>
+#include <espnow.h>
+#include <bearssl/bearssl.h>
+#include <DHT.h>
+#include <Wire.h>
+
+/* =====================================================================
+   NODO UNIFICADO PARA LA MALLA (basado en malla_espnow.ino del proyecto)
+
+   Es el MISMO firmware de la malla (ESP-NOW cifrado -> concentrador -> Pi), pero en vez de datos simulados
+   mide con los sensores reales y los pines de nododefinitivo.ino:
+
+   +------------------+-------------------+---------------------------------------+
+   | DHT22            | VCC / DATA / GND  | 3V3 / D5 (GPIO14) / GND (10k DATA-3V3)|
+   | YL-38 (YL-69)    | VCC / AO / GND    | D7 (GPIO13) / A0 / GND  (DO sin usar) |
+   | Rele (DC+/DC-/IN)| DC+ / IN / DC-    | VIN (5 V) / D6 (GPIO12) / GND         |
+   | BH1750 (opcional)| VCC / SDA/SCL/GND | 3V3 / D2 (GPIO4) / D1 (GPIO5) / GND   |
+   | Caudalimetro     | senal             | D3 (GPIO0) (opcional, USAR_SENSOR_FLUJO)|
+   +------------------+-------------------+---------------------------------------+
+   El caudalimetro va en D3 porque D5 lo usa el DHT22.
+
+   NODO TODO-EN-UNO (un solo archivo):
+     - Malla ESP-NOW cifrada (RSA-2048 + AES-256-GCM) con los 3 perfiles: 0 nodo, 1 concentrador USB, 2 nodo con WiFi (respaldo).
+     - Sensores reales: DHT22 (temp y %HR), suelo YL-38, luz BH1750 y caudal (YF-S201, L/min).
+     - RIEGO AUTOMATICO LOCAL con rele (reglas de nododefinitivo): inicia si suelo >= SUELO_ON, temp <= TEMP_MAX, sin espera ni falla;
+       termina por suelo <= SUELO_OFF, tiempo maximo, o falla del sensor. Funciona aunque no haya malla ni Pi.
+       Informa bomba / riego_s / est / esp / fallas en cada trama.
+     - Las ORDENES de riego desde el dashboard NO llegan al nodo (la malla del proyecto no las lleva): el riego es 100% local.
+     - Sin soporte del protocolo MQTT directo de FloraSense (ese es nodo_unificado.ino).
+
+   Uso: PERFIL 0 en las placas con sensores, PERFIL 1 (concentrador) en la placa USB de la Pi. CANAL igual en todas.
+   ===================================================================== */
+
+/* ------------------------------ CONFIGURACION ------------------------------ */
+/* NOMBRE_NODO: como se llamara ESTA placa en el dashboard. Cada grupo cambia SOLO esta linea: "grupo-1", "grupo-2", ...
+   Letras, numeros, - y _ (max 40). Debe ser DISTINTO en cada placa. Vacio = "nodo-<id de la placa>" automatico (unico, pero sin sentido). */
+#define NOMBRE_NODO     ""
+
+/* PERFIL: un solo archivo para todas las placas (NO guarde copias dentro de esta carpeta: Arduino junta todos los .ino y falla).
+   Es el diagrama del proyecto: los invernaderos (nodos) forman la malla, el CONCENTRADOR la oye y la une por USB con la Raspberry Pi.
+     0 = NODO de invernadero (el que va en casi todas las placas): mide, cifra y habla SOLO por radio (ESP-NOW) en un canal fijo.
+         No usa WiFi ni router: otros nodos le retransmiten hasta el concentrador.
+     1 = CONCENTRADOR PRINCIPAL: se conecta por USB a la Pi/PC (puente serie, `npm run puente`), recibe lo de la malla, lo entrega
+         a la pasarela y devuelve la respuesta por la malla. No mide nada.
+     2 = nodo con WiFi (respaldo, modo anterior): ademas de la radio, sube por HTTP a la pasarela si hay red. Necesita config_local.h. */
+#ifndef PERFIL
+  #define PERFIL        0                                // este sketch es el NODO con sensores; para el concentrador ponga 1
+#endif
+#if PERFIL == 1
+  #define MI_ID           "concentrador"
+  #define ROL_CONCENTRADOR 1
+  #define USAR_WIFI       0
+  #define FORZAR_RADIO    0
+  #define PERIODO_S       0                              // el concentrador no mide ni envia datos propios
+#elif PERFIL == 2
+  #define MI_ID           NOMBRE_NODO
+  #define ROL_CONCENTRADOR 0
+  #define USAR_WIFI       1
+  #define FORZAR_RADIO    0
+  #define PERIODO_S       10
+#else
+  #define MI_ID           NOMBRE_NODO                    // identificador de ESTE nodo: se cambia arriba, en NOMBRE_NODO
+  #define ROL_CONCENTRADOR 0
+  #define USAR_WIFI       0
+  #define FORZAR_RADIO    0                              // 1 = (solo con WiFi) manda siempre por radio para probar la malla
+  #define PERIODO_S       10                             // segundos entre envios (0 = no envia, solo hace de relevo)
+#endif
+
+/* Sensor de flujo de agua (YF-S201 o similar, de pulsos): 1 = lo lee en SENSOR_FLUJO_PIN; 0 = valor simulado. */
+#define USAR_SENSOR_FLUJO 1                              // 1 = caudalimetro real en D3 (sin sensor conectado lee 0 L/min); 0 = valor simulado
+#define SENSOR_FLUJO_PIN  D3                        // GPIO14 de la NodeMCU; cable de senal del sensor (con 5 V use un divisor de tension: el ESP8266 es de 3,3 V)
+#define PULSOS_POR_SEG_POR_LMIN 7.5f                     // YF-S201: frecuencia(Hz) = 7,5 x caudal(L/min)
+/* Tu WiFi y la IP de la pasarela van en config_local.h (copie config_local.example.h): ese archivo NO se sube a git.
+   Si no existe, se usan estos valores de ejemplo y la placa no conectara. */
+#if __has_include("config_local.h")
+  #include "config_local.h"
+#endif
+#ifndef WIFI_SSID
+  #define WIFI_SSID     "TU_WIFI"                        // red de 2,4 GHz
+#endif
+#ifndef WIFI_PASS
+  #define WIFI_PASS     "TU_CLAVE"
+#endif
+#ifndef GATEWAY_HOST
+  #define GATEWAY_HOST  "192.168.0.100"                  // IP del PC o de la Pi que corre la pasarela (puerto 3100)
+#endif
+#define GATEWAY_PORT    3100
+#define CANAL           6                        // canal ESP-NOW de TODA la malla sin WiFi (iguales en todas las placas); con WiFi manda el canal del router
+
+#define MAX_SALTOS      3                        // saltos maximos por radio (TTL inicial)
+#define WIFI_REINTENTO_S 30                      // cada cuanto reintenta el WiFi si no esta conectado
+/* --------------------------------------------------------------------------- */
+
+/* Clave PUBLICA RSA-2048 del servidor. La rellena pegar-claves.mjs; hasta entonces la placa avisa y no envia. */
+// RSA_SOCIO_PUBLICA_INICIO  (clave publica del otro grupo)
+static const uint8_t RSA_SOCIO_N[256] = {
+  0xe8, 0x04, 0xc0, 0xef, 0xd1, 0x6c, 0xfe, 0x0e, 0x77, 0x47, 0x89, 0x79, 0xbf, 0xe5, 0x39, 0x2a,
+  0x17, 0x3b, 0xca, 0x50, 0xb7, 0x4a, 0xbe, 0x74, 0x0c, 0x87, 0xdb, 0x18, 0x07, 0x8a, 0x0a, 0x51,
+  0x30, 0x81, 0x7c, 0x54, 0x2c, 0x46, 0xc8, 0xcf, 0x59, 0x9c, 0xba, 0xe9, 0x2c, 0xc7, 0x13, 0xa0,
+  0xfb, 0x99, 0xab, 0x52, 0x3d, 0xcc, 0x1f, 0xb3, 0xe6, 0xe8, 0xf3, 0x96, 0x64, 0x05, 0x43, 0x8f,
+  0x22, 0xd4, 0xd9, 0x15, 0xc0, 0x1e, 0xc3, 0x04, 0x09, 0xed, 0x1c, 0x70, 0xa6, 0x5d, 0x36, 0xf5,
+  0x86, 0x0a, 0x36, 0x9e, 0x95, 0x0f, 0xfc, 0xc6, 0x34, 0x4a, 0x38, 0x2d, 0x57, 0xef, 0xb7, 0x03,
+  0x6a, 0xc2, 0x2e, 0x80, 0x46, 0x15, 0x80, 0x32, 0xa9, 0x8d, 0xb2, 0x1b, 0x2f, 0x58, 0x29, 0xd0,
+  0x4a, 0x39, 0x48, 0x60, 0xe2, 0xe8, 0x43, 0xa2, 0xeb, 0x7e, 0xd9, 0xd6, 0x24, 0x9e, 0x11, 0xdc,
+  0xbf, 0x9c, 0xab, 0x2c, 0x1a, 0xd9, 0x12, 0x52, 0xe6, 0xc4, 0x72, 0xc9, 0xed, 0x9f, 0x71, 0x52,
+  0xc5, 0x96, 0x42, 0xd6, 0xd9, 0x9b, 0xa6, 0x49, 0x72, 0x3c, 0xa2, 0x3c, 0x4d, 0x49, 0x7f, 0x6e,
+  0x62, 0x4f, 0x30, 0xb9, 0xdd, 0xc1, 0xb1, 0x3c, 0x09, 0xcb, 0xed, 0x20, 0xf4, 0x9f, 0x08, 0x27,
+  0x6f, 0xc0, 0xc5, 0x26, 0xb1, 0x33, 0x16, 0xa6, 0xd1, 0xd6, 0xc6, 0xe4, 0xc1, 0x2a, 0xc4, 0x55,
+  0x3a, 0x55, 0x36, 0x84, 0xf6, 0x1f, 0xb3, 0xdb, 0x90, 0xf2, 0x57, 0x96, 0xae, 0xee, 0xeb, 0x68,
+  0xe2, 0x9b, 0xa0, 0x59, 0x21, 0xdb, 0x85, 0x0b, 0x2f, 0x04, 0x09, 0xfd, 0x6e, 0x55, 0x23, 0xc5,
+  0x86, 0x00, 0x4b, 0x57, 0x3d, 0xcc, 0xc5, 0x1e, 0xcb, 0x02, 0x2b, 0xdb, 0x85, 0xe3, 0x4c, 0x18,
+  0x34, 0xef, 0x31, 0x5e, 0xed, 0x51, 0x7a, 0xd2, 0x9b, 0xd9, 0xe6, 0x38, 0x5a, 0x4b, 0x03, 0x5d
+};
+static const uint8_t RSA_SOCIO_E[3] = {
+  0x01, 0x00, 0x01
+};
+// RSA_SOCIO_PUBLICA_FIN
+
+/* ------------------------------ Protocolo ------------------------------
+   paquete = MAGIA | tipo | id(4) | seq(4) | idx(4 bits)+ttl(4 bits) | total(4 bits)+intento(4 bits) | fragmento(<=238)
+   tipo 0x11 = datos hacia el servidor (id = nodo de origen), 0x12 = respuesta (id = nodo al que va dirigida)   */
+static const uint8_t  MAGIA      = 0xE6;
+static const uint8_t  TIPO_DATOS = 0x11;
+static const uint8_t  TIPO_RESP  = 0x12;
+static const uint8_t  TIPO_HOLA  = 0x13;                       // baliza: «aqui estoy» (1 byte de carga: bit0 = soy el concentrador); con ella los nodos se conocen
+static const uint32_t HOLA_MS    = 30000;                      // cada cuanto se emite la baliza
+static const uint32_t VECINO_VIGENTE_MS = 100000;              // un nodo del que no se oye baliza en este tiempo deja de contar
+static const size_t   CAB        = 12;
+static const size_t   FRAG       = 238;
+static const uint8_t  MAX_FRAGS  = 6;
+static const size_t   MSG_MAX    = MAX_FRAGS * FRAG;          // 1428 bytes de "rsa1:..." por mensaje
+static const size_t   PLANO_MAX  = 700;
+static const uint32_t ESPERA_ACUSE_MS = 15000;
+static const uint8_t  MAX_INTENTOS = 3;
+static const uint32_t RADIO_MS   = 60000;                      // tras 2 fallos de red se usa la radio este tiempo
+
+/* ------------------------------ Estado ------------------------------ */
+static uint8_t  BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+static uint32_t mi_id = 0, boot_id = 0, envios = 0;
+static uint8_t  canal = CANAL;
+static bool     srv_ok = false;                                // hay clave publica del servidor
+static char     mi_nombre[44];                                // identificador que viaja dentro del mensaje cifrado (lo reconoce la pasarela)
+static br_hmac_drbg_context rng;
+static volatile bool tx_hecho = false;
+static volatile bool puede_subir = false;                      // WiFi conectado y servidor respondiendo: este nodo puede subir tramas
+static uint32_t radio_hasta = 0;                               // mientras no se cumpla, la red normal se considera caida
+static uint8_t  fallos_red = 0;
+static uint32_t t_wifi = 0, t_envio = 0, t_hola = 0;
+
+struct Slot {                                                   // mensaje que se va armando con los fragmentos (lo llena el callback del SDK)
+  volatile bool completo;
+  bool          activo;
+  uint8_t       total, mask, ttl, intento;
+  uint32_t      id, seq, t_ms;
+  uint16_t      ultimo, n;
+  uint8_t       buf[MSG_MAX];
+};
+static Slot dat, resp;                                          // dat = datos ajenos que subo yo · resp = respuesta a mis datos
+
+/* Cache de lo ya visto: evita inundar la malla (y que un fragmento dé vueltas). */
+struct Visto { uint32_t id, seq; uint8_t tipo, idx, intento, usado; };
+static const uint8_t N_VISTOS = 64;                             // con 10 nodos hay muchos fragmentos en el aire a la vez
+static Visto vistos[N_VISTOS];
+static uint8_t vistos_i = 0;
+static bool yaVisto(uint8_t tipo, uint32_t id, uint32_t seq, uint8_t idx, uint8_t intento) {
+  for (uint8_t i = 0; i < N_VISTOS; i++) {
+    const Visto& v = vistos[i];
+    if (v.usado && v.tipo == tipo && v.id == id && v.seq == seq && v.idx == idx && v.intento == intento) return true;
+  }
+  vistos[vistos_i] = { id, seq, tipo, idx, intento, 1 };
+  vistos_i = (uint8_t)((vistos_i + 1) % N_VISTOS);
+  return false;
+}
+
+/* Cola de reenvio: el callback no puede transmitir; copia el paquete y el bucle lo emite tras un retardo aleatorio (evita choques). */
+struct Fwd { uint8_t n; uint8_t d[CAB + FRAG]; uint32_t due; };
+static const uint8_t N_FWD = 16;
+static Fwd fwd[N_FWD];
+
+/* Tabla de nodos conocidos (por las balizas TIPO_HOLA que llegan por inundacion): «todos se conocen». */
+struct Vecino { uint32_t id; uint32_t t_ms; uint8_t saltos, conc, usado; };
+static Vecino vecinos[16];
+static uint8_t hola_seq = 0;
+static void anotarVecino(uint32_t id, uint8_t saltos, uint8_t conc) {
+  int libre = -1;
+  for (uint8_t i = 0; i < 16; i++) {
+    if (vecinos[i].usado && vecinos[i].id == id) { vecinos[i].t_ms = millis(); vecinos[i].saltos = saltos; vecinos[i].conc = conc; return; }
+    if (!vecinos[i].usado && libre < 0) libre = i;
+    else if (vecinos[i].usado && (uint32_t)(millis() - vecinos[i].t_ms) > VECINO_VIGENTE_MS && libre < 0) libre = i;
+  }
+  if (libre >= 0) vecinos[libre] = { id, millis(), saltos, conc, 1 };
+}
+static uint8_t contarVecinos(bool* conc_visto) {
+  uint8_t n = 0;
+  *conc_visto = false;
+  for (uint8_t i = 0; i < 16; i++) {
+    if (!vecinos[i].usado || (uint32_t)(millis() - vecinos[i].t_ms) > VECINO_VIGENTE_MS) continue;
+    n++;
+    if (vecinos[i].conc) *conc_visto = true;
+  }
+  return n;
+}
+
+/* Mi envio en curso (por radio). */
+static uint8_t  msg_pend[MSG_MAX];
+static size_t   pend_n = 0;
+static uint32_t pend_seq = 0, pend_t = 0;
+static uint8_t  pend_intento = 0;
+static bool     esperando = false;
+static uint8_t  ultima_K[32];
+static bool     hay_K = false;
+static char     tema_rx_propio[40], tema_tx_propio[40];
+static char     repl[MSG_MAX + 8];
+
+/* ------------------------------ Utilidades ------------------------------ */
+static void poner32(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+static uint32_t leer32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+
+static const char B64T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static size_t b64Enc(const uint8_t* in, size_t n, char* out) {
+  size_t o = 0;
+  for (size_t i = 0; i < n; i += 3) {
+    uint32_t v = (uint32_t)in[i] << 16;
+    if (i + 1 < n) v |= (uint32_t)in[i + 1] << 8;
+    if (i + 2 < n) v |= in[i + 2];
+    out[o++] = B64T[(v >> 18) & 63];
+    out[o++] = B64T[(v >> 12) & 63];
+    out[o++] = (i + 1 < n) ? B64T[(v >> 6) & 63] : '=';
+    out[o++] = (i + 2 < n) ? B64T[v & 63] : '=';
+  }
+  return o;
+}
+static int b64Val(uint8_t c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+/* Decodifica EN SITIO. Devuelve los bytes, o -1 si no es Base64 valido. */
+static int b64DecEnSitio(uint8_t* p, size_t n) {
+  if (n == 0 || n % 4 != 0) return -1;
+  size_t o = 0;
+  for (size_t i = 0; i < n; i += 4) {
+    const int a = b64Val(p[i]), b = b64Val(p[i + 1]);
+    const int c = (p[i + 2] == '=') ? -2 : b64Val(p[i + 2]);
+    const int d = (p[i + 3] == '=') ? -2 : b64Val(p[i + 3]);
+    if (a < 0 || b < 0 || c == -1 || d == -1) return -1;
+    const uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((c >= 0 ? (uint32_t)c : 0) << 6) | (d >= 0 ? (uint32_t)d : 0);
+    p[o++] = (v >> 16) & 255;
+    if (c >= 0) p[o++] = (v >> 8) & 255;
+    if (d >= 0) p[o++] = v & 255;
+  }
+  return (int)o;
+}
+
+/* AES-GCM con BearSSL: cifra o descifra `datos` EN SITIO; al descifrar verifica la etiqueta (false = alterado o clave/AAD distintos). */
+static bool aesGcm(const uint8_t* clave, uint8_t nclave, bool cifrar, const uint8_t* nonce, const char* aad, uint8_t* datos, size_t largo, uint8_t* tag) {
+  br_aes_ct_ctr_keys bc;
+  br_gcm_context gc;
+  br_aes_ct_ctr_init(&bc, clave, nclave);
+  br_gcm_init(&gc, &bc.vtable, br_ghash_ctmul32);
+  br_gcm_reset(&gc, nonce, 12);
+  br_gcm_aad_inject(&gc, aad, strlen(aad));
+  br_gcm_flip(&gc);
+  br_gcm_run(&gc, cifrar ? 1 : 0, datos, largo);
+  if (cifrar) { br_gcm_get_tag(&gc, tag); return true; }
+  return br_gcm_check_tag(&gc, tag) == 1;
+}
+
+static void rngIniciar() {
+  uint32_t semilla[8];
+  for (int i = 0; i < 8; i++) semilla[i] = RANDOM_REG32;       // generador por hardware del ESP8266
+  br_hmac_drbg_init(&rng, &br_sha256_vtable, semilla, sizeof(semilla));
+}
+static void rngBytes(uint8_t* out, size_t n) {
+  uint32_t extra[4];
+  for (int i = 0; i < 4; i++) extra[i] = RANDOM_REG32;         // mas entropia fresca en cada mensaje
+  br_hmac_drbg_update(&rng, extra, sizeof(extra));
+  br_hmac_drbg_generate(&rng, out, n);
+}
+
+/* ------------------------------ Cifrado hacia el servidor ------------------------------ */
+/* Cifra `plano` ("TOKEN\n{json}") para el servidor y deja "rsa1:..." en msg_pend. La clave de un solo uso queda en ultima_K. Devuelve el largo (0 = fallo). */
+static size_t cifrarParaServidor(const char* plano, size_t n) {
+  if (n == 0 || n > PLANO_MAX) return 0;
+  static uint8_t bin[256 + 12 + PLANO_MAX + 16];                // clave envuelta | nonce | cifrado | etiqueta
+  rngBytes(ultima_K, sizeof(ultima_K));                         // AES-256 de UN SOLO USO
+  const br_rsa_public_key pk = { (unsigned char*)RSA_SOCIO_N, sizeof(RSA_SOCIO_N), (unsigned char*)RSA_SOCIO_E, sizeof(RSA_SOCIO_E) };
+  ESP.wdtFeed();
+  if (br_rsa_i15_oaep_encrypt(&rng.vtable, &br_sha256_vtable, nullptr, 0, &pk, bin, 256, ultima_K, sizeof(ultima_K)) != 256) return 0;
+  hay_K = true;
+  rngBytes(bin + 256, 12);                                      // nonce
+  memcpy(bin + 268, plano, n);
+  aesGcm(ultima_K, sizeof(ultima_K), true, bin + 256, tema_tx_propio, bin + 268, n, bin + 268 + n);
+  const size_t total = 268 + n + 16;
+  if (5 + 4 * ((total + 2) / 3) > MSG_MAX) return 0;
+  memcpy(msg_pend, "rsa1:", 5);
+  return 5 + b64Enc(bin, total, (char*)msg_pend + 5);
+}
+
+/* Abre la respuesta "rsa1:..." con ultima_K. Deja el texto ("200 0\n{json}") dentro de `m` y devuelve su puntero (nullptr = no valida). */
+static char* abrirRespuesta(uint8_t* m, size_t n) {
+  if (!hay_K || n < 9 || memcmp(m, "rsa1:", 5) != 0) return nullptr;
+  const int nb = b64DecEnSitio(m + 5, n - 5);
+  if (nb < 12 + 16 + 1) return nullptr;
+  uint8_t* bin = m + 5;
+  const size_t nc = (size_t)nb - 28;
+  if (!aesGcm(ultima_K, sizeof(ultima_K), false, bin, tema_rx_propio, bin + 12, nc, bin + 12 + nc)) return nullptr;
+  bin[12 + nc] = 0;
+  return (char*)(bin + 12);
+}
+
+/* ------------------------------ Radio ------------------------------ */
+static void alRecibir(uint8_t* mac, uint8_t* d, uint8_t len) {  // callback del SDK: solo copia / encola
+  (void)mac;
+  if (len <= CAB || d[0] != MAGIA) return;
+  const uint8_t  tipo = d[1];
+  if (tipo != TIPO_DATOS && tipo != TIPO_RESP && tipo != TIPO_HOLA) return;
+  const uint32_t id = leer32(d + 2), seq = leer32(d + 6);
+  const uint8_t  idx = d[10] & 15, ttl = d[10] >> 4, total = d[11] & 15, intento = d[11] >> 4;
+  const size_t   carga = len - CAB;
+  if (total == 0 || total > MAX_FRAGS || idx >= total || carga > FRAG) return;
+  if (idx + 1 < total && carga != FRAG) return;                 // solo el ultimo fragmento puede ser corto
+  const bool mio = (id == mi_id);
+  if (tipo == TIPO_DATOS && mio) return;                        // eco de mi propio envio retransmitido por un vecino
+  if (yaVisto(tipo, id, seq, idx, intento)) return;             // ya lo vi (o ya lo reenvie)
+  if (tipo == TIPO_HOLA) {                                      // baliza de otro nodo: lo anoto como conocido y la propago (abajo)
+    if (mio) return;
+    anotarVecino(id, (uint8_t)(MAX_SALTOS - ttl + 1), d[CAB] & 1);
+  }
+
+  Slot* s = nullptr;
+  if (tipo == TIPO_RESP && mio) s = &resp;                      // respuesta a mis datos
+  else if (tipo == TIPO_DATOS && puede_subir) s = &dat;         // tengo red: lo subo yo
+  if (s) {
+    if (s->completo) return;                                    // el anterior aun no se atendio
+    const uint32_t ahora = millis();
+    if (s->activo && (s->id != id || s->seq != seq || s->total != total)) {
+      if ((uint32_t)(ahora - s->t_ms) < 3000) return;           // hay otro en curso
+      s->activo = false;
+    }
+    if (!s->activo) { s->activo = true; s->id = id; s->seq = seq; s->total = total; s->mask = 0; s->ttl = ttl; s->intento = intento; }
+    if (s->mask & (1u << idx)) return;                          // fragmento repetido
+    memcpy(s->buf + (size_t)idx * FRAG, d + CAB, carga);
+    if (idx + 1 == total) s->ultimo = (uint16_t)carga;
+    s->mask |= (uint8_t)(1u << idx);
+    s->t_ms = ahora;
+    if (s->mask == (uint8_t)((1u << total) - 1)) {
+      s->n = (uint16_t)((size_t)(total - 1) * FRAG + s->ultimo);
+      s->activo = false;
+      s->completo = true;
+    }
+    return;
+  }
+  /* No es para mi / no puedo subirlo: lo retransmito (inundacion con TTL), tambien las respuestas ajenas de vuelta al origen. */
+  if (ttl == 0 || (tipo == TIPO_RESP && mio)) return;
+  for (uint8_t i = 0; i < N_FWD; i++) {
+    if (fwd[i].n != 0) continue;
+    memcpy(fwd[i].d, d, len);
+    fwd[i].d[10] = (uint8_t)(idx | ((ttl - 1) << 4));
+    fwd[i].due = millis() + 5 + (RANDOM_REG32 % 56);            // con muchos nodos, mas dispersion para que no choquen
+    fwd[i].n = len;
+    return;
+  }
+}
+static void alEnviar(uint8_t* mac, uint8_t estado) { (void)mac; (void)estado; tx_hecho = true; }
+
+/* Difunde un mensaje "rsa1:..." partido en fragmentos. */
+static bool enviarMensaje(uint8_t tipo, uint32_t id, uint32_t seq, const uint8_t* msg, size_t n, uint8_t ttl, uint8_t intento) {
+  const uint8_t nfr = (uint8_t)((n + FRAG - 1) / FRAG);
+  if (n == 0 || nfr > MAX_FRAGS) return false;
+  uint8_t paq[CAB + FRAG];
+  for (uint8_t i = 0; i < nfr; i++) {
+    const size_t k = (n - (size_t)i * FRAG < FRAG) ? n - (size_t)i * FRAG : FRAG;
+    paq[0] = MAGIA; paq[1] = tipo; poner32(paq + 2, id); poner32(paq + 6, seq);
+    paq[10] = (uint8_t)(i | (ttl << 4)); paq[11] = (uint8_t)(nfr | (intento << 4));
+    memcpy(paq + CAB, msg + (size_t)i * FRAG, k);
+    tx_hecho = false;
+    if (esp_now_send(BCAST, paq, (int)(CAB + k)) != 0) return false;
+    const uint32_t t0 = millis();
+    while (!tx_hecho && (uint32_t)(millis() - t0) < 40) delay(1);
+    delay(2);                                                   // respiro para que el receptor termine de copiar el anterior
+  }
+  return true;
+}
+
+static void atenderReenvios() {
+  for (uint8_t i = 0; i < N_FWD; i++) {
+    if (fwd[i].n == 0 || (int32_t)(millis() - fwd[i].due) < 0) continue;
+    const uint8_t ttl = fwd[i].d[10] >> 4;
+    esp_now_send(BCAST, fwd[i].d, fwd[i].n);
+    if (fwd[i].d[1] != TIPO_HOLA)
+      Serial.printf("   reenvio fragmento %u/%u de nodo-%06x seq %lu (ttl restante %u)\n", (unsigned)((fwd[i].d[10] & 15) + 1), (unsigned)(fwd[i].d[11] & 15),
+                    (unsigned)leer32(fwd[i].d + 2), (unsigned long)leer32(fwd[i].d + 6), (unsigned)ttl);
+    fwd[i].n = 0;
+    delay(3);
+  }
+}
+
+/* Baliza «aqui estoy»: la oyen (y propagan, con TTL) todos los nodos, asi cada uno sabe cuantos nodos hay en la malla y si ve al concentrador. */
+static void enviarHola() {
+  uint8_t paq[CAB + 1];
+  paq[0] = MAGIA; paq[1] = TIPO_HOLA; poner32(paq + 2, mi_id); poner32(paq + 6, ++hola_seq);
+  paq[10] = (uint8_t)(0 | (MAX_SALTOS << 4)); paq[11] = 1;      // idx 0 de 1 fragmento, intento 0
+  paq[CAB] = ROL_CONCENTRADOR ? 1 : 0;
+  yaVisto(TIPO_HOLA, mi_id, hola_seq, 0, 0);                    // no reprocesar mi propia baliza si un vecino me la devuelve
+  esp_now_send(BCAST, paq, (int)sizeof(paq));
+}
+
+/* ------------------------------ WiFi y servidor ------------------------------ */
+#if USAR_WIFI
+static void fijarCanalRadio(uint8_t c) {
+  canal = c;
+  esp_now_set_peer_channel(BCAST, canal);
+}
+static uint8_t canal_router = 0;                                // canal del router si ya se vio en un escaneo (0 = aun no se sabe)
+static void conectarWifi(uint32_t ms) {
+  t_wifi = millis();
+  // Con el canal conocido se conecta sin escanear (mas rapido). Si el intento se queda "inactivo" (estado 0) se relanza cada 6 s.
+  WiFi.begin(WIFI_SSID, WIFI_PASS, canal_router);
+  Serial.printf("WiFi: conectando a %s ", WIFI_SSID);
+  uint32_t t_begin = millis();
+  for (uint32_t t0 = millis(); WiFi.status() != WL_CONNECTED && (uint32_t)(millis() - t0) < ms; ) {
+    delay(250); Serial.print('.'); ESP.wdtFeed();
+    if ((uint32_t)(millis() - t_begin) >= 6000 && WiFi.status() != WL_CONNECTED) { WiFi.disconnect(); WiFi.begin(WIFI_SSID, WIFI_PASS, canal_router); t_begin = millis(); }
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("\nWiFi OK, IP %s, canal %d (ESP-NOW usa este canal)\n", WiFi.localIP().toString().c_str(), (int)WiFi.channel());
+    fijarCanalRadio((uint8_t)WiFi.channel());
+  } else {
+    WiFi.disconnect();
+    // Sin conexion igual hay que oir a los vecinos: se busca el router por su nombre y se usa SU canal (ellos estan ahi).
+    uint8_t c = CANAL;
+    const int n = WiFi.scanNetworks();
+    for (int i = 0; i < n; i++) {
+      if (WiFi.SSID(i) == WIFI_SSID) { c = (uint8_t)WiFi.channel(i); canal_router = c; Serial.printf("\nWiFi: %s visible en el canal %d (rssi %d) pero no conecta", WIFI_SSID, (int)c, (int)WiFi.RSSI(i)); break; }
+    }
+    WiFi.scanDelete();
+    Serial.printf("\nWiFi: no conecta (estado %d: 1=no ve la red, 4=clave mal, 6=rechazada o desconectada); solo radio en el canal %d%s; reintento en %d s\n", (int)WiFi.status(), (int)c, c == CANAL ? " (CANAL del sketch)" : " (el del router)", (int)WIFI_REINTENTO_S);
+    wifi_set_channel(c);
+    fijarCanalRadio(c);
+  }
+}
+#endif
+
+/* POST de una carga "rsa1:..." a la pasarela (/relay/nodo-<id>). `via`/`saltos` solo si la sube un relevo en nombre de otro.
+   La respuesta queda en `out` (NUL-terminada). Devuelve el codigo HTTP (<= 0: sin conexion). */
+static int postServidor(uint32_t id, const uint8_t* msg, size_t n, const char* via, int saltos, char* out, size_t cap, size_t* nout) {
+  *nout = 0;
+  WiFiClient cli;
+  HTTPClient http;
+  char uri[32];
+  snprintf(uri, sizeof(uri), "/relay/nodo-%06x", (unsigned)id);
+  if (!http.begin(cli, GATEWAY_HOST, GATEWAY_PORT, uri)) return -1;
+  http.setTimeout(6000);
+  http.addHeader("Content-Type", "text/plain");
+  if (via) { http.addHeader("X-Via", via); http.addHeader("X-Saltos", String(saltos)); }
+  int code = http.POST(msg, n);
+  if (code > 0) {
+    String r = http.getString();
+    if (r.length() < cap) { memcpy(out, r.c_str(), r.length() + 1); *nout = r.length(); }
+    else code = -3;
+  }
+  http.end();
+  return code;
+}
+
+static void anotarFalloRed() {
+  if (++fallos_red >= 2) {
+    radio_hasta = millis() + RADIO_MS;
+    fallos_red = 0;
+    Serial.printf("   RED: 2 fallos seguidos -> uso la radio %lu s\n", (unsigned long)(RADIO_MS / 1000));
+  }
+}
+
+/* ------------------------------ Datos que se envian ------------------------------ */
+/* >>> AQUI se arma el JSON de sus datos. Los valores son FALSOS; cambielos por lecturas reales. Formato del contrato (docs/contrato-api.md):
+   si falta algun campo el dashboard lo acepta; solo `seq` es obligatorio. <<< */
+static float aleatorio(float a, float b) { return a + (b - a) * (float)random(0, 10000) / 10000.0f; }
+
+/* Flujo de agua en L/min. Con USAR_SENSOR_FLUJO 1 se cuentan los pulsos del sensor desde la lectura anterior; si no, un valor simulado. */
+#if USAR_SENSOR_FLUJO
+static volatile uint32_t pulsos_flujo = 0;
+static uint32_t t_flujo = 0;
+static void ICACHE_RAM_ATTR contarPulso() { pulsos_flujo++; }
+static void iniciarFlujo() {
+  pinMode(SENSOR_FLUJO_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(SENSOR_FLUJO_PIN), contarPulso, FALLING);
+  t_flujo = millis();
+}
+static float leerFlujo() {
+  noInterrupts(); const uint32_t p = pulsos_flujo; pulsos_flujo = 0; interrupts();
+  const uint32_t ahora = millis();
+  const float seg = (float)(ahora - t_flujo) / 1000.0f;
+  t_flujo = ahora;
+  return seg > 0.1f ? ((float)p / seg) / PULSOS_POR_SEG_POR_LMIN : 0.0f;
+}
+#else
+static void iniciarFlujo() {}
+static float leerFlujo() { return aleatorio(1.2f, 2.4f); }
+#endif
+
+/* ------------------------------ Sensores reales (pines de nododefinitivo.ino) ------------------------------ */
+#define PIN_DHT          14   // D5: DATA del DHT22
+#define PIN_SUELO_VCC    13   // D7: VCC del YL-38 (solo se energiza al medir)
+#define PIN_RELE         12   // D6: IN del rele de la bomba
+#define PIN_LED           2   // D4: LED de la placa (se enciende con LOW) = regando
+#define PIN_SDA           4   // D2: I2C BH1750
+#define PIN_SCL           5   // D1
+#define BH1750_DIR       0x23
+#define RELE_ACTIVO_EN_BAJO  false   // jumper en H (activo en alto), como nododefinitivo
+#define NIVEL_RELE_OFF   (RELE_ACTIVO_EN_BAJO ? HIGH : LOW)
+#define SUELO_MUESTRAS       10
+#define SUELO_ESTABILIZA_MS  40
+#define SUELO_DISPERSION_MAX 150     // max-min mayor => lectura inestable (cable suelto)
+#define SUELO_RAW_MIN_VALIDO 20      // por debajo => AO sin conectar o modulo sin energia
+
+static DHT dht(PIN_DHT, DHT22);
+static bool luz_detectada = false;
+
+static bool luzEscribir(uint8_t cmd) {
+  Wire.beginTransmission(BH1750_DIR);
+  Wire.write(cmd);
+  return Wire.endTransmission() == 0;
+}
+static bool luzDetectar() {
+  if (!luzEscribir(0x01) || !luzEscribir(0x10)) return false;
+  luz_detectada = true;
+  return true;
+}
+/* false = el BH1750 no esta (no es una falla: "luz" va null). */
+static bool leerLuz(float& lux) {
+  if (!luz_detectada) { luzDetectar(); return false; }
+  if (Wire.requestFrom((uint8_t)BH1750_DIR, (uint8_t)2) != 2) { luz_detectada = false; return false; }
+  const uint8_t alto = Wire.read();
+  const uint8_t bajo = Wire.read();
+  lux = (float)(((uint16_t)alto << 8) | bajo) / 1.2f;
+  return true;
+}
+
+/* Suelo 0..1023 (menos = mas humedo). true si la lectura es valida. */
+static bool medirSuelo(int& raw) {
+  digitalWrite(PIN_SUELO_VCC, HIGH);
+  delay(SUELO_ESTABILIZA_MS);
+  (void)analogRead(A0);                                          // descarte: el ADC da un valor malo al energizar
+  delay(2);
+  long suma = 0;
+  int minimo = 1023, maximo = 0;
+  for (int i = 0; i < SUELO_MUESTRAS; i++) {
+    int v = analogRead(A0);
+    if (v > 1023) v = 1023;
+    suma += v;
+    if (v < minimo) minimo = v;
+    if (v > maximo) maximo = v;
+    delay(2);
+  }
+  digitalWrite(PIN_SUELO_VCC, LOW);                              // sonda sin energia (evita la corrosion)
+  raw = (int)(suma / SUELO_MUESTRAS);
+  return (maximo - minimo) <= SUELO_DISPERSION_MAX && raw >= SUELO_RAW_MIN_VALIDO;
+}
+
+static void iniciarSensores() {
+  digitalWrite(PIN_RELE, NIVEL_RELE_OFF);                        // rele apagado antes de pasarlo a salida (sin pulso)
+  pinMode(PIN_RELE, OUTPUT);
+  digitalWrite(PIN_RELE, NIVEL_RELE_OFF);
+  digitalWrite(PIN_LED, HIGH);                                   // LED apagado (activo en bajo)
+  pinMode(PIN_LED, OUTPUT);
+  pinMode(PIN_SUELO_VCC, OUTPUT);
+  digitalWrite(PIN_SUELO_VCC, LOW);
+  dht.begin();
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClockStretchLimit(2000);
+  if (luzDetectar()) delay(180);
+}
+
+/* ------------------------------ Riego automatico local (reglas de nododefinitivo.ino) ------------------------------ */
+#define RIEGO_AUTO        1        // 0 = nunca riega solo (solo mide)
+#define SUELO_ON           700      // suelo_raw >= esto: SECO -> regar
+#define SUELO_OFF          500      // suelo_raw <= esto: ya esta humedo -> parar
+#define SUELO_SAT          300      // suelo_raw <  esto: SATURADO -> no regar
+#define TEMP_MAX           40.0f    // no regar sobre esta temperatura (C)
+#define RIEGO_MAX_S        30       // corte duro por ciclo de riego
+#define ESPERA_RIEGO_S     300      // descanso del motor entre riegos
+#define ARRANQUE_SIN_RIEGO_S 20     // tras encender no se inicia riego automatico
+#define MUESTREO_S         10       // segundos entre mediciones (en reposo)
+#define MUESTREO_RIEGO_S   5        // ... mientras la bomba esta encendida
+
+static bool     u_hay = false, u_dht_ok = false, u_suelo_ok = false, u_luz_ok = false;
+static float    u_t = 0, u_h = 0, u_lux = 0;
+static int      u_suelo = 0;
+static bool     bomba = false, en_espera = false;
+static uint32_t t_bomba_ini = 0, t_espera_ini = 0, t_muestreo = 0;
+
+static void bombaAplicar(bool on) {
+  digitalWrite(PIN_RELE, on ? (RELE_ACTIVO_EN_BAJO ? LOW : HIGH) : NIVEL_RELE_OFF);
+  digitalWrite(PIN_LED, on ? LOW : HIGH);
+}
+static void bombaEncender() { bomba = true; t_bomba_ini = millis(); bombaAplicar(true);  Serial.println("[BOMBA ENCENDIDA]"); }
+static void bombaApagar(const char* motivo) {
+  if (!bomba) return;
+  bomba = false; en_espera = true; t_espera_ini = millis(); bombaAplicar(false);
+  Serial.printf("[BOMBA APAGADA] %s\n", motivo);
+}
+
+static const char* estadoRiego() {
+  if (bomba) return "riego";
+  if (!u_hay || !u_suelo_ok) return "bloq_sensor";
+  if (u_suelo < SUELO_SAT) return "saturado";
+  if (en_espera || millis() < (uint32_t)ARRANQUE_SIN_RIEGO_S * 1000UL) return "espera";
+  if (u_suelo >= SUELO_ON && (!u_dht_ok || u_t > TEMP_MAX)) return "bloq_temp";
+  return "idle";
+}
+static uint32_t esperaRestanteS() {
+  uint32_t r = 0;
+  const uint32_t ahora = millis();
+  if (ahora < (uint32_t)ARRANQUE_SIN_RIEGO_S * 1000UL) r = ((uint32_t)ARRANQUE_SIN_RIEGO_S * 1000UL - ahora) / 1000UL;
+  if (en_espera && !bomba) {
+    const uint32_t pasado = ahora - t_espera_ini;
+    const uint32_t total = (uint32_t)ESPERA_RIEGO_S * 1000UL;
+    if (pasado < total) { const uint32_t e = (total - pasado) / 1000UL; if (e > r) r = e; }
+  }
+  return r;
+}
+
+/* Mide todo y evalua el riego. */
+static void muestrear() {
+  const float h = dht.readHumidity();
+  const float t = dht.readTemperature();
+  u_dht_ok = !isnan(h) && !isnan(t) && t >= -40.0f && t <= 80.0f && h >= 0.0f && h <= 100.0f;
+  if (u_dht_ok) { u_t = t; u_h = h; }
+  u_suelo_ok = medirSuelo(u_suelo);
+  u_luz_ok = leerLuz(u_lux);
+  u_hay = true;
+
+  if (bomba) {
+    if (!u_suelo_ok)              bombaApagar("falla del sensor de suelo");
+    else if (u_suelo <= SUELO_OFF) bombaApagar("objetivo alcanzado");
+    return;
+  }
+#if RIEGO_AUTO
+  if (millis() < (uint32_t)ARRANQUE_SIN_RIEGO_S * 1000UL) return;
+  if (en_espera && (uint32_t)(millis() - t_espera_ini) >= (uint32_t)ESPERA_RIEGO_S * 1000UL) en_espera = false;
+  if (en_espera || !u_suelo_ok || !u_dht_ok) return;
+  if (u_suelo >= SUELO_ON && u_suelo >= SUELO_SAT && u_t <= TEMP_MAX) bombaEncender();
+#endif
+}
+
+/* En CADA vuelta: corte por tiempo y medicion periodica. */
+static void tickRiego() {
+  if (bomba && (uint32_t)(millis() - t_bomba_ini) >= (uint32_t)RIEGO_MAX_S * 1000UL) bombaApagar("tiempo maximo");
+  const uint32_t per = (uint32_t)(bomba ? MUESTREO_RIEGO_S : MUESTREO_S) * 1000UL;
+  if (!u_hay ? millis() >= 3000UL : (uint32_t)(millis() - t_muestreo) >= per) {   // la 1.a vez a los 3 s (el DHT22 pide ~2 s)
+    t_muestreo = millis();
+    muestrear();
+  }
+}
+
+static size_t armarJson(char* out, size_t cap) {
+  bool conc = false;
+  const unsigned nvec = contarVecinos(&conc);                   // nodos de la malla que se oyen (por las balizas)
+
+  char s_t[12], s_h[12], s_suelo[8], s_luz[12], s_fallas[48];
+  if (u_hay && u_dht_ok) { snprintf(s_t, sizeof(s_t), "%.1f", (double)u_t); snprintf(s_h, sizeof(s_h), "%.1f", (double)u_h); }
+  else                   { strcpy(s_t, "null"); strcpy(s_h, "null"); }
+  if (u_hay && u_suelo_ok) snprintf(s_suelo, sizeof(s_suelo), "%d", u_suelo); else strcpy(s_suelo, "null");
+  if (u_hay && u_luz_ok)   snprintf(s_luz, sizeof(s_luz), "%.0f", (double)u_lux); else strcpy(s_luz, "null");
+
+  // Fallas de sensor (nombres en minuscula: el dashboard solo admite a-z, 0-9 y _).
+  size_t n = 0;
+  s_fallas[n++] = '[';
+  if (u_hay && !u_dht_ok)   n += snprintf(s_fallas + n, sizeof(s_fallas) - n, "%s\"dht\"", n > 1 ? "," : "");
+  if (u_hay && !u_suelo_ok) n += snprintf(s_fallas + n, sizeof(s_fallas) - n, "%s\"suelo\"", n > 1 ? "," : "");
+  s_fallas[n++] = ']';
+  s_fallas[n] = 0;
+
+  const uint32_t riego_s = bomba ? (millis() - t_bomba_ini) / 1000UL : 0;
+  return snprintf(out, cap,
+      "{\"v\":1,\"fw\":\"malla-2\",\"boot\":%lu,\"seq\":%lu,\"up\":%lu,\"temp\":%s,\"hum_aire\":%s,\"suelo_raw\":%s,\"flujo_lmin\":%.2f,"
+      "\"luz\":%s,\"bomba\":%d,\"riego_s\":%lu,\"est\":\"%s\",\"esp\":%lu,\"rssi\":%d,\"vecinos\":%u,\"conc\":%d,\"fallas\":%s}",
+      (unsigned long)boot_id, (unsigned long)envios, (unsigned long)(millis() / 1000), s_t, s_h, s_suelo, (double)leerFlujo(),
+      s_luz, bomba ? 1 : 0, (unsigned long)riego_s, estadoRiego(), (unsigned long)esperaRestanteS(),
+      (WiFi.status() == WL_CONNECTED ? (int)WiFi.RSSI() : -90), nvec, conc ? 1 : 0, s_fallas);
+}
+
+static void mostrarRespuesta(char* texto, const char* origen) {
+  if (!texto) { Serial.printf("<< respuesta de %s RECHAZADA (etiqueta invalida)\n", origen); return; }
+  char* nl = strchr(texto, '\n');
+  if (nl) *nl = 0;
+  Serial.printf("<< respuesta recibida (%s): HTTP %s  %.90s\n", origen, texto, nl ? nl + 1 : "");
+}
+
+static void enviarRadio() {
+  const bool ok = enviarMensaje(TIPO_DATOS, mi_id, pend_seq, msg_pend, pend_n, MAX_SALTOS, pend_intento);
+  Serial.printf(">> RADIO envio %lu, intento %u/%u, ttl %u: %s\n", (unsigned long)pend_seq, (unsigned)(pend_intento + 1), (unsigned)MAX_INTENTOS, (unsigned)MAX_SALTOS,
+                ok ? "difundido" : "FALLO al enviar");
+  esperando = ok;
+  pend_t = millis();
+}
+
+static void enviarDato() {
+  envios++;
+  static char plano[PLANO_MAX + 1];
+  const size_t lt = snprintf(plano, sizeof(plano), "%s\n", mi_nombre);
+  const size_t lj = armarJson(plano + lt, sizeof(plano) - lt);
+  const uint32_t t0 = millis();
+  const size_t n = cifrarParaServidor(plano, lt + lj);
+  if (n == 0) { Serial.println("ERROR: no se pudo cifrar con la clave publica del servidor (RSA_SOCIO_*)"); return; }
+  pend_n = n; pend_seq = envios; pend_intento = 0; esperando = false;
+  Serial.printf("\n>> envio %lu: %u bytes cifrados (cifrar %lu ms)\n   json: %s\n", (unsigned long)pend_seq, (unsigned)n, (unsigned long)(millis() - t0), plano + lt);
+
+  if (!FORZAR_RADIO && puede_subir) {
+    size_t nr = 0;
+    const int code = postServidor(mi_id, msg_pend, n, nullptr, 0, repl, sizeof(repl), &nr);
+    if (code == 200) {
+      fallos_red = 0;
+      mostrarRespuesta(abrirRespuesta((uint8_t*)repl, nr), "servidor, directo");
+      return;
+    }
+    if (code > 0 && code < 500) { Serial.printf("   servidor respondio HTTP %d (la radio no ayuda)\n", code); fallos_red = 0; return; }
+    Serial.printf("   servidor sin respuesta (HTTP %d) -> lo mando por radio\n", code);
+    anotarFalloRed();
+  } else if (FORZAR_RADIO) {
+    Serial.println("   FORZAR_RADIO 1 -> por radio");
+  } else {
+    Serial.println("   sin ruta a la red -> por radio");
+  }
+  enviarRadio();
+}
+
+/* Un vecino sin red me manda datos y YO tengo red: los subo en su nombre y le devuelvo la respuesta (cifrada para el, yo no la abro). */
+static void subirComoRelevo() {
+  const uint32_t id = dat.id, seq = dat.seq;
+  const uint8_t intento = dat.intento;                            // la respuesta lleva el mismo intento: asi los vecinos no la descartan como repetida
+  int saltos = (int)MAX_SALTOS - (int)dat.ttl + 1;               // recibido con ttl = MAX_SALTOS => llego directo => 1 salto
+  if (saltos < 1) saltos = 1;
+  if (saltos > 15) saltos = 15;
+  char via[16];
+  snprintf(via, sizeof(via), "nodo-%06x", (unsigned)mi_id);
+  Serial.printf("\n<< datos de nodo-%06x (seq %lu, %u bytes, %d salto(s) por radio): los subo yo\n", (unsigned)id, (unsigned long)seq, (unsigned)dat.n, saltos);
+  size_t nr = 0;
+  const int code = postServidor(id, dat.buf, dat.n, via, saltos, repl, sizeof(repl), &nr);
+  dat.completo = false;
+  if (code == 200 && nr > 0) {
+    fallos_red = 0;
+    const bool ok = enviarMensaje(TIPO_RESP, id, seq, (const uint8_t*)repl, nr, MAX_SALTOS, intento);
+    Serial.printf(">> subido via mi (nodo-%06x): la pasarela contesto, respuesta %s hacia nodo-%06x\n", (unsigned)mi_id, ok ? "difundida" : "NO se pudo difundir", (unsigned)id);
+  } else {
+    Serial.printf("   no pude subirlo (HTTP %d)\n", code);
+    if (code <= 0 || code >= 500) anotarFalloRed();
+  }
+}
+
+/* ------------------------------ Concentrador (PERFIL 1): puente USB con la Pi ------------------------------
+   Protocolo por el puerto serie (una linea por mensaje; lo que NO empieza con '@' es registro de depuracion y el puente lo ignora):
+     ESP -> Pi   @HOLA <nombre>
+                 @RX <origen-hex> <seq> <intento> <saltos> <via> <mensaje rsa1:...>      mensaje completo de un nodo de la malla
+     Pi  -> ESP  @TX <origen-hex> <seq> <intento> <respuesta rsa1:...>                   se difunde por la malla hacia el origen   */
+#if ROL_CONCENTRADOR
+static char linea_pi[MSG_MAX + 80];
+static size_t linea_n = 0;
+static bool   linea_descartar = false;
+
+static void pasarAlPuente() {
+  int saltos = (int)MAX_SALTOS - (int)dat.ttl + 1;
+  if (saltos < 1) saltos = 1;
+  if (saltos > 15) saltos = 15;
+  Serial.printf("\n@RX %06x %lu %u %d nodo-%06x ", (unsigned)dat.id, (unsigned long)dat.seq, (unsigned)dat.intento, saltos, (unsigned)mi_id);
+  Serial.write(dat.buf, dat.n);
+  Serial.print('\n');
+  dat.completo = false;
+}
+
+static void atenderLineaPi(char* l, size_t n) {
+  if (n < 5 || strncmp(l, "@TX ", 4) != 0) return;
+  char* p = l + 4;
+  char* fin = nullptr;
+  const uint32_t id = (uint32_t)strtoul(p, &fin, 16);
+  if (fin == p || *fin != ' ') return;
+  p = fin + 1;
+  const uint32_t seq = (uint32_t)strtoul(p, &fin, 10);
+  if (fin == p || *fin != ' ') return;
+  p = fin + 1;
+  const uint8_t intento = (uint8_t)strtoul(p, &fin, 10);
+  if (fin == p || *fin != ' ') return;
+  p = fin + 1;
+  const size_t nm = n - (size_t)(p - l);
+  const bool ok = enviarMensaje(TIPO_RESP, id, seq, (const uint8_t*)p, nm, MAX_SALTOS, intento);
+  Serial.printf(">> respuesta de la Pi hacia nodo-%06x seq %lu: %s por la malla\n", (unsigned)id, (unsigned long)seq, ok ? "difundida" : "NO se pudo difundir");
+}
+
+static void leerPuente() {
+  while (Serial.available() > 0) {
+    const int c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (!linea_descartar && linea_n > 0) { linea_pi[linea_n] = 0; atenderLineaPi(linea_pi, linea_n); }
+      linea_n = 0; linea_descartar = false;
+    } else if (linea_n < sizeof(linea_pi) - 1) {
+      linea_pi[linea_n++] = (char)c;
+    } else {
+      linea_descartar = true;                                   // linea demasiado larga: se ignora hasta el salto de linea
+    }
+  }
+}
+#endif
+
+static void atenderAcuse() {
+  char* texto = nullptr;
+  const bool mio = esperando && resp.seq == pend_seq;
+  if (mio) texto = abrirRespuesta(resp.buf, resp.n);
+  if (mio) {
+    mostrarRespuesta(texto, "por la malla");
+    if (texto) esperando = false;
+  }
+  resp.completo = false;
+}
+
+/* ------------------------------ setup / loop ------------------------------ */
+void setup() {
+#if ROL_CONCENTRADOR
+  Serial.setRxBufferSize(2048);                                 // la Pi manda lineas de hasta ~1,5 KB; el buffer por defecto (256) las cortaria
+#endif
+  Serial.begin(115200);
+  delay(300);
+  system_update_cpu_freq(SYS_CPU_160MHZ);
+  mi_id = ESP.getChipId();
+  boot_id = RANDOM_REG32;
+  randomSeed(RANDOM_REG32);
+  rngIniciar();
+  snprintf(tema_tx_propio, sizeof(tema_tx_propio), "invernadero/nodo-%06x/tx", (unsigned)mi_id);
+  snprintf(tema_rx_propio, sizeof(tema_rx_propio), "invernadero/nodo-%06x/rx", (unsigned)mi_id);
+  Serial.printf("\n\n=== Malla ESP-NOW · %s ===\n", ROL_CONCENTRADOR ? "CONCENTRADOR (puente USB con la Pi)" : (USAR_WIFI ? "nodo con WiFi (respaldo)" : "nodo de invernadero (solo radio)"));
+  iniciarFlujo();
+#if !ROL_CONCENTRADOR
+  iniciarSensores();                                            // el concentrador no mide: no toca esos pines
+#endif
+
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(false);                                 // el reintento lo controlo yo (un escaneo constante estorba a la radio)
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+#if !USAR_WIFI
+  wifi_set_channel(CANAL);                                      // sin WiFi la radio se queda en CANAL; con WiFi el canal lo decide el router
+#endif
+  if (esp_now_init() != 0) { Serial.println("ERROR: esp_now_init"); return; }
+  esp_now_set_self_role(ESP_NOW_ROLE_COMBO);
+  esp_now_add_peer(BCAST, ESP_NOW_ROLE_COMBO, canal, nullptr, 0);
+  esp_now_register_recv_cb(alRecibir);
+  esp_now_register_send_cb(alEnviar);
+#if USAR_WIFI
+  conectarWifi(20000);
+#endif
+
+  for (size_t i = 0; i < sizeof(RSA_SOCIO_N); i++) if (RSA_SOCIO_N[i]) { srv_ok = true; break; }
+  { const char* w = MI_ID; bool bien = w[0] && strlen(w) <= 40; for (const char* p = w; *p && bien; p++) bien = isalnum((unsigned char)*p) || *p == 0x2D || *p == 0x5F; if (bien) snprintf(mi_nombre, sizeof(mi_nombre), "%s", w); else snprintf(mi_nombre, sizeof(mi_nombre), "nodo-%06x", (unsigned)mi_id); }
+  Serial.printf("MAC de esta placa: %s\n", WiFi.macAddress().c_str());
+  Serial.printf("id nodo-%06x · canal ESP-NOW %d · saltos max %d\n", (unsigned)mi_id, (int)canal, (int)MAX_SALTOS);
+  Serial.printf("clave publica del servidor: %s · identificador: %s\n", srv_ok ? "cargada" : "FALTA (pegar-claves.mjs)", mi_nombre);
+#if ROL_CONCENTRADOR
+  Serial.println("concentrador: oigo la malla y entrego cada mensaje a la Pi por USB (@RX); la respuesta vuelve por la malla (@TX). Ejecute «npm run puente» en la Pi/PC.");
+  Serial.printf("@HOLA %s\n", mi_nombre);
+#elif USAR_WIFI
+  Serial.printf("servidor: http://%s:%d  · %s\n", GATEWAY_HOST, (int)GATEWAY_PORT, FORZAR_RADIO ? "FORZAR_RADIO (mis datos van siempre por radio)" : "mis datos van por la red y, si falla, por radio");
+#else
+  Serial.printf("solo radio en el canal %d: mis datos los retransmiten los vecinos hasta el concentrador (max %d saltos)\n", (int)canal, (int)MAX_SALTOS);
+#endif
+  t_envio = millis() - (uint32_t)PERIODO_S * 1000UL + 4000UL;   // primer envio a los ~4 s
+  t_hola = millis() - HOLA_MS + 3000UL + (RANDOM_REG32 % 4000);  // primera baliza a los ~3-7 s (distinta en cada placa)
+}
+
+void loop() {
+  ESP.wdtFeed();
+#if !ROL_CONCENTRADOR
+  tickRiego();                                                  // riego local: corte por tiempo y medicion periodica
+#endif
+#if USAR_WIFI
+  const bool wifi = WiFi.status() == WL_CONNECTED;
+  if (wifi && (uint8_t)WiFi.channel() != canal) fijarCanalRadio((uint8_t)WiFi.channel());
+  if (!wifi && (uint32_t)(millis() - t_wifi) >= (uint32_t)WIFI_REINTENTO_S * 1000UL && !esperando) conectarWifi(10000);
+  puede_subir = wifi && (int32_t)(millis() - radio_hasta) >= 0;
+#else
+  puede_subir = ROL_CONCENTRADOR ? true : false;                // el concentrador es el unico que «sube» (a la Pi, por USB)
+#endif
+
+#if ROL_CONCENTRADOR
+  leerPuente();
+  if (dat.completo) pasarAlPuente();
+  static uint32_t t_vivo = 0;
+  if ((uint32_t)(millis() - t_vivo) >= 20000) { t_vivo = millis(); Serial.printf("\n@HOLA %s\n", mi_nombre); }   // para que un puente que se conecte despues me reconozca
+#else
+  if (dat.completo) subirComoRelevo();
+#endif
+  if (resp.completo) atenderAcuse();
+  atenderReenvios();
+  if ((uint32_t)(millis() - t_hola) >= HOLA_MS) { t_hola = millis(); enviarHola(); }
+
+  if (esperando && (uint32_t)(millis() - pend_t) >= ESPERA_ACUSE_MS) {
+    if ((uint8_t)(pend_intento + 1) < MAX_INTENTOS) { pend_intento++; Serial.printf("   sin respuesta para el envio %lu; reintento por radio\n", (unsigned long)pend_seq); enviarRadio(); }
+    else { Serial.printf("   sin respuesta para el envio %lu tras %u intentos: lo doy por perdido\n", (unsigned long)pend_seq, (unsigned)MAX_INTENTOS); esperando = false; }
+  }
+  if (PERIODO_S > 0 && srv_ok && !esperando && (uint32_t)(millis() - t_envio) >= (uint32_t)PERIODO_S * 1000UL) {
+    t_envio = millis();
+    enviarDato();
+  }
+  delay(2);
+}

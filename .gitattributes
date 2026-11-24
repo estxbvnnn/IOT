@@ -1,0 +1,2 @@
+# Los scripts de la Pi deben quedar con fin de linea LF (bash falla con CRLF)
+*.sh text eol=lf

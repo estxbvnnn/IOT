@@ -25,11 +25,13 @@
     "uplink": "tsx scripts/uplink.ts",
     "aws:mock": "tsx scripts/aws-mock.ts",
     "puente": "tsx scripts/puente-serie.ts",
+    "simular-malla": "tsx scripts/simular-malla.ts",
     "sync:bootstrap": "tsx scripts/sync-bootstrap.ts",
     "api:key": "tsx scripts/api-key.ts",
     "e2e": "tsx scripts/e2e.ts",
     "db:retention": "tsx scripts/db-retention.ts",
     "db:reset-data": "tsx scripts/db-reset-data.ts",
+    "db:eliminar": "tsx scripts/db-eliminar.ts",
     "simulate": "tsx scripts/simulate.ts",
     "demo": "tsx scripts/simulate.ts --scenario demo --fast --speed 120"
   },

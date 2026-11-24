@@ -81,7 +81,7 @@ describe('envío a la nube · ciclo', () => {
     const r = await uplinkOnce(db, cfg, { fetch: f })
     expect(r.ok).toBe(false)
     expect(r.error).toContain('503')
-    expect(guardados).toEqual([{ lastId: 10, error: 'la nube respondió HTTP 503' }])
+    expect(guardados).toEqual([{ lastId: 10, error: 'la nube respondió HTTP 503 «x»' }])
   })
 
   it('sin internet tampoco lanza ni pierde datos', async () => {

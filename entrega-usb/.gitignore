@@ -1,0 +1,6 @@
+# Copia versionada del paquete del USB (sin lo que ya está en invernadero-iot/ ni secretos).
+# El USB real = esta carpeta + pi/dashboard, pi/supabase, pi/docker (de invernadero-iot/) + pi/secrets + pi/entrega.env.
+pi/entrega.env
+pi/secrets/
+clave_privada*.h
+*.pem

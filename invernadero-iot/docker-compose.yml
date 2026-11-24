@@ -114,6 +114,7 @@ services:
       MQTT_CIFRADO: ${MQTT_CIFRADO:-permitir}    # permitir = todo · exigir = solo aes o rsa · exigir-rsa = solo rsa (clave pública/privada)
       MQTT_RSA_PRIVATE_KEY_FILE: /run/secrets/mqtt-rsa-private.pem   # clave PRIVADA de la Pi (modo rsa); si el archivo no existe, no hay rsa
       ACEPTAR_NODOS_NUEVOS: ${ACEPTAR_NODOS_NUEVOS:-0}   # PRUEBAS: 1 = acepta cualquier identificador («GRUPO-A») y da de alta los nodos nuevos solos (docs/malla-espnow.md). NO en produccion
+      NODO_SIN_SENAL_S: ${NODO_SIN_SENAL_S:-90}   # segundos sin tramas para registrar NODO_DESCONECTADO (eventos: bash eventos.sh)
       GATEWAY_PORT: "3100"
       TZ: ${TZ:-America/Santiago}
     volumes:
@@ -173,6 +174,9 @@ services:
       AWS_UPLINK_URL: ${AWS_UPLINK_URL:-}
       AWS_UPLINK_API_KEY: ${AWS_UPLINK_API_KEY:-}
       AWS_PUBLIC_KEY_FILE: ${AWS_PUBLIC_KEY_FILE:-}     # p. ej. /run/secrets/aws-public.pem (clave PÚBLICA de AWS; la privada solo la tiene AWS)
+      # Nombre de ESTA Pi dentro de AWS: la clave de cada lectura es (origen, id). Una Pi nueva (base en cero) reinicia sus ids en 1: con el
+      # mismo origen que otra Pi anterior, AWS descartaría en silencio las lecturas repetidas. Use un origen distinto por Pi o por entrega.
+      UPLINK_ORIGEN: ${UPLINK_ORIGEN:-}                  # vacío = «pi-invernadero»
       UPLINK_INTERVAL_S: ${UPLINK_INTERVAL_S:-5}
       UPLINK_SIN_CIFRAR: ${UPLINK_SIN_CIFRAR:-0}        # 1 = sin cifrar, SOLO para pruebas
     volumes:
@@ -198,6 +202,24 @@ services:
       - "${CONCENTRADOR_DEV:-/dev/ttyUSB0}:${CONCENTRADOR_DEV:-/dev/ttyUSB0}"
     group_add:
       - dialout                                         # permiso para abrir el puerto serie
+    healthcheck:
+      disable: true
+    depends_on:
+      gateway:
+        condition: service_started
+
+  # Invernaderos SIMULADOS de la malla (para probar sin placas): entran por /relay cifrados igual que los nodos reales.
+  # Solo con ACEPTAR_NODOS_NUEVOS=1 (dan de alta cada invernadero solos). Se apaga con `docker compose stop simulador`.
+  #   docker compose --profile simulador up -d simulador          (SIM_NODOS=10 por defecto; SIM_INTERVALO_S=5; SIM_NOMBRES=GRUPO-A,GRUPO-B para nombres propios)
+  simulador:
+    logging: *log
+    <<: *tools
+    profiles: ["simulador"]
+    restart: unless-stopped
+    command: ["node", "--import", "tsx", "scripts/simular-malla.ts", "--gateway", "http://gateway:3100",
+              "--clave-privada", "/run/secrets/mqtt-rsa-private.pem", "--nodos", "${SIM_NODOS:-10}", "--intervalo", "${SIM_INTERVALO_S:-5}", "--nombres", "${SIM_NOMBRES:-}"]
+    volumes:
+      - ./secrets:/run/secrets:ro
     healthcheck:
       disable: true
     depends_on:
@@ -233,6 +255,24 @@ services:
     entrypoint: ["node", "--import", "tsx", "scripts/api-key.ts"]
     environment:
       <<: *db-app
+    healthcheck:
+      disable: true
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # Elimina invernaderos (y sus datos) de la base local: docker compose --profile tools run --rm eliminar [códigos…] [--sin-senal H] [--yes]
+  # Sin argumentos solo lista. Usa el rol administrador de la base (el de la aplicación no puede borrar nodos).
+  eliminar:
+    logging: *log
+    <<: *tools
+    profiles: ["tools"]
+    restart: "no"
+    entrypoint: ["node", "--import", "tsx", "scripts/db-eliminar.ts"]
+    environment:
+      <<: *db-app
+      DATABASE_ADMIN_USER: postgres
+      DATABASE_ADMIN_PASSWORD: ${POSTGRES_PASSWORD}
     healthcheck:
       disable: true
     depends_on:

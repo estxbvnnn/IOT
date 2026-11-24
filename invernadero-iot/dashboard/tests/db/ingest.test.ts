@@ -62,7 +62,7 @@ describe('POST /api/ingest · recepción de telemetría', () => {
       if (r.status !== 200) return
       expect(r.body).toMatchObject({ ok: true, t: T0.toISOString() })
       expect(r.body.dup).toBeUndefined()
-      expect(r.body.cfg).toMatchObject({ intervalo_s: 300, suelo_on: 700, suelo_off: 500, suelo_sat: 300, temp_max: 40, riego_max_s: 30, espera_s: 300 })
+      expect(r.body.cfg).toMatchObject({ intervalo_s: 30, suelo_on: 700, suelo_off: 500, suelo_sat: 300, temp_max: 40, riego_max_s: 30, espera_s: 30 })
       expect(r.body.ordenes).toEqual([])
 
       const [row] = await tx<{ temp_c: number; soil_raw: number; soil_pct: number; light_lux: number; greenhouse_id: number; rssi: number }[]>`

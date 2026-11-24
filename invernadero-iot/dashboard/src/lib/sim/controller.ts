@@ -29,7 +29,7 @@ export interface ControllerConfig {
 }
 
 export const DEFAULT_CONFIG: ControllerConfig = {
-  ver: 0, intervalS: 300, soilOn: 700, soilOff: 500, soilSat: 300, tempMax: 40, pumpMaxS: 30, waitS: 300,
+  ver: 0, intervalS: 30, soilOn: 700, soilOff: 500, soilSat: 300, tempMax: 40, pumpMaxS: 30, waitS: 30,
 }
 
 /** Límites duros del nodo: ninguna configuración u orden del servidor puede superarlos. */

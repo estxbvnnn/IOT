@@ -1,0 +1,4 @@
+# Claves privadas y datos de prueba: NUNCA al repositorio
+clave_privada*.h
+claves/
+pruebas/tmp/

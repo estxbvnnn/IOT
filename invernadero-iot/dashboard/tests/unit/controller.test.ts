@@ -4,6 +4,7 @@ import { DEFAULT_CONFIG, NodeController, type ControllerConfig, type Order, vali
 /** Reloj de pruebas: todo el controlador recibe el tiempo inyectado (sin timers reales). */
 const S = 1000
 const cfg = (over: Partial<ControllerConfig> = {}): ControllerConfig => ({ ...DEFAULT_CONFIG, ...over })
+const espera300 = cfg({ waitS: 300, intervalS: 300 })
 const dry = (temp = 25) => ({ soilRaw: 750, tempC: temp })
 const orderRiego = (id: string, dur: number, vence = 240): Order => ({ id, tipo: 'riego', dur_s: dur, vence_s: vence })
 
@@ -90,7 +91,7 @@ describe('corte duro por tiempo máximo (30 s por ciclo)', () => {
 
 describe('espera obligatoria entre riegos (300 s)', () => {
   it('no vuelve a partir antes de 5 min y sí a los 5 min', () => {
-    const c = new NodeController(cfg())
+    const c = new NodeController(espera300)
     c.tick(0, dry())
     c.tick(30_000) // corte por tiempo
     expect(c.state(30_000)).toBe('espera')
@@ -189,7 +190,7 @@ describe('órdenes manuales', () => {
   })
 
   it('rechaza durante la espera entre riegos e indica los segundos que faltan', () => {
-    const c = new NodeController(cfg())
+    const c = new NodeController(espera300)
     c.handleOrder(orderRiego('a', 10), 0)
     c.tick(10 * S)
     const ack = c.handleOrder(orderRiego('b', 10), 70 * S)

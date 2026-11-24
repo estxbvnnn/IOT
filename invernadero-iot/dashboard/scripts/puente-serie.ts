@@ -16,7 +16,14 @@ import { ReadlineParser, SerialPort } from 'serialport'
 import { parseLinea, procesarRx } from './lib/puente-core'
 
 const stamp = () => new Date().toISOString().replace('T', ' ').slice(0, 19)
-const log = (m: string) => console.log(`[${stamp()}] ${m}`)
+// Además de la consola, cada línea se manda a la pasarela (POST /evento) para que salga en la página «Sistema» del dashboard.
+// Es solo registro: si la pasarela no responde se descarta sin molestar al puente.
+const log = (m: string) => {
+  console.log(`[${stamp()}] ${m}`)
+  fetch(`${process.env.GATEWAY_URL ?? 'http://localhost:3100'}/evento`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fuente: 'puente', linea: m }), signal: AbortSignal.timeout(2000),
+  }).catch(() => undefined)
+}
 
 const GATEWAY = process.env.GATEWAY_URL ?? 'http://localhost:3100'
 const BAUD = Number(process.env.PUENTE_BAUDIOS ?? 115200)
@@ -31,11 +38,12 @@ async function elegirPuerto(): Promise<string | null> {
   const lista = await SerialPort.list()
   const candidatos = lista.filter((p) => p.vendorId && VENDORS.has(p.vendorId.toLowerCase()))
   if (candidatos.length === 1) return candidatos[0]!.path
-  if (candidatos.length === 0) log('No encuentro ningún ESP por USB. Conéctelo, o indique el puerto: npm run puente -- COM4')
+  if (candidatos.length === 0) log('PUERTO_ERROR no encuentro ningún ESP por USB: conéctelo (cable de datos) o indique el puerto: npm run puente -- COM4')
   else log(`Hay varios puertos posibles (${candidatos.map((c) => c.path).join(', ')}): indique cuál: npm run puente -- <puerto>`)
   return null
 }
 
+let ultimoErrorAbrir = 0
 let cola: Promise<void> = Promise.resolve()   // los mensajes se atienden de a uno: el ESP no puede enviar dos respuestas a la vez
 
 function conectar(path: string): Promise<void> {
@@ -43,26 +51,45 @@ function conectar(path: string): Promise<void> {
     const port = new SerialPort({ path, baudRate: BAUD, autoOpen: false })
     const parser = port.pipe(new ReadlineParser({ delimiter: '\n' }))
     let abierto = false
+    let vivo = false                       // ¿el concentrador está dando señal? (manda «@HOLA» cada 20 s)
+    let ultimaSenal = 0
+    const vigilante = setInterval(() => {
+      if (vivo && Date.now() - ultimaSenal > 60_000) {
+        vivo = false
+        log(`CONCENTRADOR_SIN_SENAL el puerto ${path} sigue abierto pero no llega «@HOLA» hace 60 s (¿placa colgada o con otro firmware? pruebe reiniciarla: botón RST o desenchufar y enchufar)`)
+      }
+    }, 10_000)
 
     parser.on('data', (raw: string) => {
       const l = parseLinea(raw)
-      if (l.kind === 'hola') { log(`Concentrador conectado: ${l.nombre} (${path})`); return }
+      if (l.kind !== 'log') ultimaSenal = Date.now()
+      if (l.kind === 'hola') {
+        if (!vivo) { vivo = true; log(`CONCENTRADOR_CONECTADO ${l.nombre} responde en ${path}`) }   // una sola vez; no en cada @HOLA
+        return
+      }
       if (l.kind === 'log') { if (VERBOSE && l.texto.trim()) log(`ESP: ${l.texto}`); return }
-      log(`<< nodo-${l.origen} seq ${l.seq} (${l.saltos} salto(s) por radio, lo oyó ${l.via}) → pasarela`)
+      log(`TRAMA_RX nodo-${l.origen} seq ${l.seq}: llegó por radio (${l.saltos} salto(s), la oyó ${l.via}) → la subo a la pasarela`)
       cola = cola.then(async () => {
         const r = await procesarRx(l, GATEWAY)
-        if (r.tx === null) { log(`   sin respuesta para nodo-${l.origen} seq ${l.seq}: ${r.estado}`); return }
+        if (r.tx === null) { log(`SIN_RESPUESTA nodo-${l.origen} seq ${l.seq}: ${r.estado}`); return }
         await new Promise<void>((ok) => port.write(r.tx!, () => port.drain(() => ok())))
-        log(`>> respuesta de la pasarela hacia nodo-${l.origen} seq ${l.seq} (por la malla)`)
-      }).catch((e: Error) => log(`   error: ${e.message}`))
+        log(`RESPUESTA_TX nodo-${l.origen} seq ${l.seq}: respuesta de la pasarela enviada por la malla`)
+      }).catch((e: Error) => log(`PUENTE_ERROR nodo-${l.origen} seq ${l.seq}: ${e.message}`))
     })
 
-    port.on('close', () => { if (abierto) log('Se perdió el puerto serie; reintento…'); resolve() })
-    port.on('error', (e) => { log(`Puerto serie: ${e.message}`); resolve() })
+    port.on('close', () => { clearInterval(vigilante); if (abierto) log(`CONCENTRADOR_DESCONECTADO se perdió el puerto ${path} (¿se desenchufó el cable?); reintento cada 3 s`); resolve() })
+    port.on('error', (e) => { clearInterval(vigilante); log(`PUERTO_ERROR ${path}: ${e.message}`); resolve() })
     port.open((err) => {
-      if (err) { log(`No pude abrir ${path}: ${err.message}`); resolve(); return }
+      if (err) {
+        clearInterval(vigilante)
+        // se reintenta cada 3 s; el aviso sale la primera vez y luego 1 por minuto para no llenar el registro
+        if (Date.now() - ultimoErrorAbrir > 60_000) { ultimoErrorAbrir = Date.now(); log(`PUERTO_ERROR no pude abrir ${path}: ${err.message} (¿otro programa lo usa, p. ej. el Monitor Serie? ¿falta permiso? reintento cada 3 s)`) }
+        resolve(); return
+      }
       abierto = true
-      log(`Puerto ${path} abierto a ${BAUD} baudios · pasarela ${GATEWAY}`)
+      log(`PUERTO_ABIERTO ${path} a ${BAUD} baudios · pasarela ${GATEWAY} (esperando al concentrador…)`)
+      // Al abrir, el sistema activa DTR/RTS y en varias placas (adaptador FTDI/CH340 con auto-reset) eso las deja EN RESET o mudas: se hace un reinicio limpio (RTS 150 ms) con GPIO0 en modo normal (DTR suelto).
+      port.set({ dtr: false, rts: true }, () => setTimeout(() => port.set({ dtr: false, rts: false }, () => undefined), 150))   // pulso de reset: la placa arranca de cero
     })
   })
 }

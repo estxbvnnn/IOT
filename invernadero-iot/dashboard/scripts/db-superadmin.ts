@@ -49,15 +49,20 @@ async function main(): Promise<void> {
     }
     await audit(sql, { actorLabel: 'sistema', action: existing ? 'user.password_reset' : 'user.create', detail: { email, role: 'superadmin', via: 'db:superadmin' } })
 
-    const old = fs.existsSync(credentialsFile) ? fs.readFileSync(credentialsFile, 'utf8') : ''
-    const header = old.includes('| Rol |') ? '' : '# Cuentas demo\n\n| Rol | Correo | Contraseña |\n|---|---|---|\n'
-    // Si ya había una fila de este correo (restablecimiento), se reemplaza para no dejar una contraseña vieja.
-    const kept = old.split('\n').filter((l) => !l.includes(`\`${email}\``)).join('\n').replace(/\n*$/, '\n')
-    fs.writeFileSync(credentialsFile, `${kept === '\n' ? '' : kept}${header}| ${ROLE_LABELS.superadmin} | \`${email}\` | \`${password}\` |\n`, { mode: 0o600 })
-
+    // La contraseña se muestra ANTES de intentar guardarla: guardar es solo una comodidad del PC de desarrollo y no debe impedir verla.
     console.log(`✓ ${existing ? 'contraseña restablecida' : 'cuenta creada'}: ${email}`)
     console.log(`  contraseña: ${password}`)
-    console.log(`  (también en ${path.relative(process.cwd(), credentialsFile)})`)
+
+    try {
+      const old = fs.existsSync(credentialsFile) ? fs.readFileSync(credentialsFile, 'utf8') : ''
+      const header = old.includes('| Rol |') ? '' : '# Cuentas demo\n\n| Rol | Correo | Contraseña |\n|---|---|---|\n'
+      // Si ya había una fila de este correo (restablecimiento), se reemplaza para no dejar una contraseña vieja.
+      const kept = old.split('\n').filter((l) => !l.includes(`\`${email}\``)).join('\n').replace(/\n*$/, '\n')
+      fs.writeFileSync(credentialsFile, `${kept === '\n' ? '' : kept}${header}| ${ROLE_LABELS.superadmin} | \`${email}\` | \`${password}\` |\n`, { mode: 0o600 })
+      console.log(`  (también en ${path.relative(process.cwd(), credentialsFile)})`)
+    } catch {
+      // En un contenedor (la Pi) esa carpeta no es escribible: no es un error.
+    }
   } finally {
     await sql.end({ timeout: 5 })
   }

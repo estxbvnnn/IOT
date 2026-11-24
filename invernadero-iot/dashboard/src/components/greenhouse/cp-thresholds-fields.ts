@@ -43,7 +43,7 @@ export const DEFAULT_THRESHOLDS: ThresholdValues = {
   soilOn: 700, soilOff: 500, soilSat: 300,
   tempMax: 40, tempHeat: 35, tempCold: 5, tempFrost: 2,
   humAirMin: 30, humAirMax: 90,
-  pumpMaxS: 30, pumpWaitS: 300, intervalS: 300,
+  pumpMaxS: 30, pumpWaitS: 30, intervalS: 30,
 }
 
 export const GROUPS: { id: string; title: string; description?: string; keys: readonly ThresholdKey[] }[] = [

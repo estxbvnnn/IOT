@@ -15,6 +15,8 @@ import type { KeyObject } from 'node:crypto'
 import type { FrameReply, Gateway } from './gateway-core'
 import type { RouteInfo } from '../../src/lib/services/ingest'
 import { type Modo, type Politica, bytesRsa, codificar, decodificar } from './mqtt-crypto'
+import { armarDetalle } from '../../src/lib/sistema/cripto'
+import type { EventoSistema } from './sistema-eventos'
 
 export const TOPIC_TX = 'invernadero/+/tx'
 const TX_RE = /^invernadero\/([A-Za-z0-9_-]{1,40})\/tx$/
@@ -61,6 +63,7 @@ export interface MqttOptions {
   /** «permitir» (por defecto): acepta todo y responde en el formato recibido. «exigir»: solo aes o rsa. «exigir-rsa»: solo rsa. */
   politica?: Politica
   log: (msg: string) => void
+  evento?: (e: EventoSistema) => void
 }
 
 export interface PayloadOptions {
@@ -68,6 +71,8 @@ export interface PayloadOptions {
   rsaPrivada?: KeyObject | null
   politica?: Politica
   log: (msg: string) => void
+  /** Recibe, por cada trama descifrada, los pasos del descifrado y el mensaje final (página «Sistema»). Nunca claves ni tokens. */
+  evento?: (e: EventoSistema) => void
 }
 
 /**
@@ -81,14 +86,26 @@ export function crearProcesador(gw: Gateway, o: PayloadOptions) {
   const rsa = o.rsaPrivada ?? null
   // Último formato visto por tema: se registra solo cuando cambia (una trama cada 5 s llenaría el registro).
   const modoVisto = new Map<string, Modo>()
+  const descartadoLog = new Map<string, number>()
 
   return async function procesar(
     topic: string, payload: Buffer | string, route: RouteInfo,
   ): Promise<{ replyTopic: string; text: string } | { replyTopic: string; text: string; descartado: true } | null> {
     const dec = decodificar(payload, topic, clave, politica, rsa)
     if (!dec.ok) {
-      // Nunca se registra el contenido (puede traer el token): solo el motivo.
-      o.log(`MQTT: mensaje descartado en ${topic} (${dec.motivo})`)
+      // Nunca se registra el contenido (puede traer el token): solo el motivo (y una pista de qué hacer). Un aviso por minuto por tema y motivo.
+      const clavePrev = `${topic}|${dec.motivo}`
+      const ahoraMs = Date.now()
+      if (ahoraMs - (descartadoLog.get(clavePrev) ?? 0) >= 60_000) {
+        descartadoLog.set(clavePrev, ahoraMs)
+        const pista: Record<string, string> = {
+          descifrado_fallido: 'no se pudo descifrar: la placa lleva otra clave pública (¿firmware de otro USB/Pi?) o el mensaje llegó dañado',
+          sin_clave: 'llegó cifrado pero esta Pi no tiene esa clave (revise secrets/ y MQTT_AES_KEY)',
+          cifrado_requerido: 'llegó sin cifrar y la Pi exige cifrado',
+          b64_invalido: 'el mensaje no es Base64 válido (llegó cortado o dañado)',
+        }
+        o.log(`TRAMA_DESCARTADA ${topic.split('/')[1] ?? topic}: ${dec.motivo} · ${pista[dec.motivo] ?? 'motivo desconocido'}`)
+      }
       if (dec.motivo === 'cifrado_requerido') {
         const m = TX_RE.exec(topic)
         if (m) return { replyTopic: `invernadero/${m[1]}/rx`, text: formatRx({ status: 400, body: { ok: false, error: 'cifrado_requerido' } }), descartado: true }
@@ -119,7 +136,25 @@ export function crearProcesador(gw: Gateway, o: PayloadOptions) {
       reply = { status: 500, body: { ok: false, error: 'server' } }
     }
     if (route.via) o.log(`MALLA: trama de ${topic.split('/')[1]} subida por ${route.via} (${route.hops ?? '?'} salto(s)) -> HTTP ${reply.status}`)
-    return { replyTopic: tx.replyTopic, text: codificar(formatRx(reply), tx.replyTopic, dec.modo, clave, dec.sesion ?? null) }
+    const respuestaClaro = formatRx(reply)
+    const respuestaCifrada = codificar(respuestaClaro, tx.replyTopic, dec.modo, clave, dec.sesion ?? null)
+    if (o.evento) {
+      try {
+        const nodo = TX_RE.exec(topic)?.[1] ?? null
+        const crudo = typeof payload === 'string' ? payload : payload.toString('utf8')
+        const detalle = armarDetalle({
+          modo: dec.modo, tema: topic, transporte: route.transport, via: route.via ?? null, saltos: route.hops ?? null,
+          payload: crudo, claveBytes: rsa ? bytesRsa(rsa) : undefined, aesBits: clave ? clave.length * 8 : undefined,
+          sesion: dec.sesion ?? null, texto: dec.texto, http: reply.status, respuestaClaro, respuestaCifrada,
+        })
+        o.evento({
+          fuente: 'cifrado', nivel: reply.status === 200 ? 'info' : 'aviso', codigo: 'CIFRADO_RX', nodo,
+          mensaje: `${nodo ?? '?'}: ${detalle.modo === 'rsa' ? 'RSA-2048 + AES-256-GCM' : detalle.modo} · ${detalle.enElCable.caracteres} caracteres → ${detalle.mensaje.bytes} bytes descifrados → HTTP ${reply.status}`,
+          detalle: detalle as unknown as Record<string, unknown>,
+        })
+      } catch { /* el registro nunca debe afectar a la trama */ }
+    }
+    return { replyTopic: tx.replyTopic, text: respuestaCifrada }
   }
 }
 

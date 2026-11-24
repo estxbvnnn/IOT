@@ -16,9 +16,11 @@
  */
 import { syncOnce, summarize } from './lib/sync-core'
 import { appDb, loadEnvFiles, supabaseDb } from './lib/scriptenv'
+import { RegistroSistema } from './lib/sistema-eventos'
 
 const stamp = () => new Date().toISOString().replace('T', ' ').slice(0, 19)
-const log = (m: string) => console.log(`[${stamp()}] ${m}`)
+const registro = new RegistroSistema()   // copia cada línea a iot.system_events (página «Sistema»)
+const log = (m: string) => { console.log(`[${stamp()}] ${m}`); registro.linea('sync', m) }
 
 const everyS = Math.max(10, Number(process.env.SYNC_INTERVAL_S ?? 300))
 const DRY = process.env.SYNC_DRY_RUN === '1'
@@ -34,6 +36,7 @@ async function main(): Promise<void> {
     return
   }
   const local = appDb(2)
+  registro.conectar(local)
   const remote = supabaseDb()
   let running = false
   let lastOk = true

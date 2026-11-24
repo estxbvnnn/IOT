@@ -133,7 +133,11 @@ export async function uplinkOnce(
     const headers: Record<string, string> = { 'content-type': contentType }
     if (cfg.apiKey) headers['x-api-key'] = cfg.apiKey
     const res = await doFetch(cfg.url, { method: 'POST', headers, body, signal: AbortSignal.timeout(cfg.timeoutMs ?? 8000) })
-    if (!res.ok) throw new Error(`la nube respondió HTTP ${res.status}`)
+    if (!res.ok) {
+      // Se incluye un trozo de la respuesta (p. ej. «Internal Server Error» de API Gateway = la función Lambda no existe o falla; 403 = clave API errónea).
+      const cuerpo = (typeof res.text === 'function' ? await res.text().catch(() => '') : '').replace(/\s+/g, ' ').trim().slice(0, 140)
+      throw new Error(`la nube respondió HTTP ${res.status}${cuerpo ? ` «${cuerpo}»` : ''}`)
+    }
     const newLast = lecturas[lecturas.length - 1]!.id
     await saveCursor(db, newLast, null)
     return { ok: true, sent: lecturas.length, lastId: newLast, ms: Date.now() - t0 }
