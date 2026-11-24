@@ -4,13 +4,14 @@ import { Activity, ChevronRight, Lock } from 'lucide-react'
 import { FilterBar } from '@/components/admin/filter-bar'
 import { PageHeader } from '@/components/admin/page-header'
 import { AutoRefresh } from '@/components/sistema/auto-refresh'
+import { Cadena } from '@/components/sistema/cadena'
 import { CifradoLista } from '@/components/sistema/cifrado-lista'
 import { EventosTabla } from '@/components/sistema/eventos-tabla'
 import { Card, EmptyState } from '@/components/ui/card'
 import { getDb } from '@/lib/db'
 import { requirePermission } from '@/lib/dal'
 import { fmtDateTimeSec } from '@/lib/format'
-import { FUENTES_SISTEMA, listarCifrado, listarEventos, resumenSistema } from '@/lib/services/sistema'
+import { FUENTES_SISTEMA, estadoCadena, listarCifrado, listarEventos, resumenSistema } from '@/lib/services/sistema'
 
 export const metadata: Metadata = { title: 'Sistema' }
 
@@ -36,6 +37,7 @@ export default async function SistemaPage({ searchParams }: { searchParams: Sear
 
   const cifrado = vista === 'cifrado' ? await listarCifrado(db, 10, nodo || undefined) : []
   const resumen = vista === 'conexiones' ? await resumenSistema(db) : null
+  const cadena = vista === 'conexiones' ? await estadoCadena(db) : null
   const eventos = vista === 'registros' ? await listarEventos(db, { fuente, nivel, nodo, beforeId, limit: 100 }) : null
 
   return (
@@ -64,6 +66,12 @@ export default async function SistemaPage({ searchParams }: { searchParams: Sear
             Aquí nunca se muestran claves ni tokens: solo tamaños, valores públicos del sobre (nonce, etiqueta) y una huella de la clave de un solo uso.
           </aside>
         </>
+      )}
+
+      {cadena && (
+        <Card className="mb-4" title="Cadena de datos en vivo" description="Una luz por tramo según su último evento · verde funcionando · amarillo sin actividad reciente · rojo con error · gris sin datos">
+          <Cadena tramos={cadena} />
+        </Card>
       )}
 
       {resumen && (

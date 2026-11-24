@@ -65,7 +65,8 @@ export interface PasoDescifrado {
 }
 
 export interface DetalleCifrado {
-  modo: 'claro' | 'b64' | 'aes' | 'rsa'
+  /** 'radio' = tramo por aire de OTRO grupo (formato de Víctor: RSA-1024 + AES-256-CBC), abierto por nuestro concentrador. */
+  modo: 'claro' | 'b64' | 'aes' | 'rsa' | 'radio'
   tema: string
   transporte: string
   via: string | null
@@ -79,7 +80,7 @@ export interface DetalleCifrado {
 }
 
 export interface EntradaDetalle {
-  modo: DetalleCifrado['modo']
+  modo: Exclude<DetalleCifrado['modo'], 'radio'>
   tema: string
   transporte: string
   via?: string | null
@@ -168,5 +169,100 @@ export function armarDetalle(e: EntradaDetalle): DetalleCifrado {
     pasos,
     mensaje: { bytes: Buffer.byteLength(e.texto, 'utf8'), plano: planoSeguro(e.texto, 900), campos },
     respuesta: { http: e.http, bytesClaro: Buffer.byteLength(e.respuestaClaro, 'utf8'), caracteresCifrados: e.respuestaCifrada.length },
+  }
+}
+
+// ------------------------------------------------------------------------------------------- tramo de radio de OTRO grupo
+/**
+ * Lo que informa nuestro concentrador (línea «@CIFRA {json}» por USB) al abrir un paquete de otro grupo (formato de Víctor):
+ *   PaqueteMeshCifrado de 221 bytes = MAC origen 6 ‖ MAC destino 6 ‖ TTL 1 ‖ IV 16 ‖ clave AES envuelta con RSA-1024 (128) ‖ MensajeMesh cifrado 64
+ * Solo trae valores públicos del paquete (IV, primeros bytes de la clave envuelta y del cifrado) y los campos ya descifrados.
+ */
+export interface DatosRadio {
+  mac: string
+  nombre: string
+  ttl: number
+  bytes: number
+  rsaBits: number
+  /** Milisegundos que tardó el ESP8266 en abrir el RSA. */
+  ms: number
+  claveHex: string
+  ivHex: string
+  ctHex: string
+  tipo: number
+  seq: number
+  temp: number
+  hum: number
+  suelo: number
+  bomba: number
+  fan: number
+}
+
+const HEXN = (n: number) => new RegExp(`^[0-9a-f]{2,${n}}$`)
+const num = (v: unknown, min: number, max: number): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? v : null)
+
+/** Valida lo que manda el puente (viene de un cable USB: no se confía en nada). null si algo no calza. */
+export function validarRadio(x: unknown): DatosRadio | null {
+  if (!x || typeof x !== 'object') return null
+  const o = x as Record<string, unknown>
+  const mac = typeof o.mac === 'string' ? o.mac.toUpperCase() : ''
+  const nombre = typeof o.nombre === 'string' ? o.nombre : ''
+  const hex = (k: string, n: number) => (typeof o[k] === 'string' && HEXN(n).test((o[k] as string).toLowerCase()) ? (o[k] as string).toLowerCase() : null)
+  if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac) || !/^[A-Za-z0-9_-]{1,40}$/.test(nombre)) return null
+  const claveHex = hex('clave', 64), ivHex = hex('iv', 32), ctHex = hex('ct', 64)
+  const ttl = num(o.ttl, 0, 15), bytes = num(o.bytes, 1, 250), rsaBits = num(o.rsa_bits, 512, 4096), ms = num(o.ms, 0, 60000)
+  const tipo = num(o.tipo, 0, 255), seq = num(o.seq, 0, 4294967295)
+  const temp = num(o.temp, -100, 150), hum = num(o.hum, -1, 101), suelo = num(o.suelo, -1, 101), bomba = num(o.bomba, 0, 1), fan = num(o.fan, 0, 1)
+  if (claveHex === null || ivHex === null || ctHex === null || ttl === null || bytes === null || rsaBits === null || ms === null ||
+      tipo === null || seq === null || temp === null || hum === null || suelo === null || bomba === null || fan === null) return null
+  return { mac, nombre, ttl, bytes, rsaBits, ms, claveHex, ivHex, ctHex, tipo, seq, temp, hum, suelo, bomba, fan }
+}
+
+/** id de chip que usa la pasarela para ese nodo: los 3 últimos bytes de la MAC («nodo-8d572e»). */
+export const nodoDeMac = (mac: string): string => `nodo-${mac.split(':').slice(3).join('').toLowerCase()}`
+
+export function armarDetalleRadio(d: DatosRadio): DetalleCifrado {
+  const sueloRaw = Math.round(1023 - d.suelo * 10.23)
+  const campos = { tipo: d.tipo === 1 ? '1 (telemetría)' : d.tipo === 3 ? '3 (ACK)' : String(d.tipo), id_paquete: d.seq, temperatura: d.temp, humedad_aire: d.hum, humedad_suelo: d.suelo, bomba_on: d.bomba, fan_on: d.fan }
+  const pasos: PasoDescifrado[] = [
+    {
+      n: 1, donde: 'En el aire (ESP-NOW, canal 6)', titulo: `Llega por radio un paquete de ${d.nombre} (otro grupo)`,
+      explica: 'Es el formato acordado entre los grupos. Lo que se ve en el aire son bytes ilegibles: solo las MAC y el TTL van en claro.',
+      datos: [{ k: 'Origen', v: `${d.nombre} · ${d.mac}` }, { k: 'Tamaño', v: `${d.bytes} bytes (cabe en un solo paquete ESP-NOW de 250)` }, { k: 'Saltos restantes (TTL)', v: String(d.ttl) }],
+    },
+    {
+      n: 2, donde: 'Concentrador (ESP8266)', titulo: 'Separa las partes del paquete',
+      explica: 'MAC origen ‖ MAC destino ‖ TTL ‖ IV ‖ clave AES envuelta con RSA ‖ mensaje cifrado. Son valores públicos: por sí solos no revelan nada.',
+      datos: [
+        { k: 'IV (16 bytes)', v: espaciado(d.ivHex) },
+        { k: `Clave envuelta (RSA-${d.rsaBits})`, v: `${d.rsaBits / 8} bytes · ${espaciado(d.claveHex)} …` },
+        { k: 'Mensaje cifrado', v: `64 bytes · ${espaciado(d.ctHex)} …` },
+      ],
+    },
+    {
+      n: 3, donde: 'Concentrador (ESP8266)', titulo: `RSA-${d.rsaBits}: abre la clave con NUESTRA clave privada`,
+      explica: `${d.nombre} cifró la clave AES con nuestra clave PÚBLICA (la del directorio que compartimos). Solo nuestra placa tiene la privada. RSA-${d.rsaBits} y no 2048 porque el paquete debe caber en 250 bytes.`,
+      datos: [{ k: 'Algoritmo', v: `RSA-${d.rsaBits} · OAEP · SHA-256` }, { k: 'Tiempo en el ESP8266', v: `${d.ms} ms` }, { k: 'Clave recuperada', v: '32 bytes (AES-256) · no se muestra' }],
+    },
+    {
+      n: 4, donde: 'Concentrador (ESP8266)', titulo: 'AES-256-CBC: descifra los 64 bytes del mensaje',
+      explica: 'Con la clave y el IV se recupera la estructura MensajeMesh (64 bytes exactos = 4 bloques AES). CBC no trae etiqueta: la autenticidad la da que el emisor esté en el directorio.',
+      datos: Object.entries(campos).map(([k, v]) => ({ k, v: String(v) })),
+    },
+    {
+      n: 5, donde: 'Concentrador → pasarela', titulo: 'Se convierte a NUESTRA trama y se vuelve a cifrar',
+      explica: 'El concentrador arma la trama del dashboard y la cifra con la clave pública de nuestra Pi (RSA-2048 + AES-256-GCM). Ese segundo tramo aparece en esta misma lista como un mensaje «rsa» del mismo nodo.',
+      datos: [
+        { k: 'Nodo en el dashboard', v: `${d.nombre} (${nodoDeMac(d.mac)})` },
+        { k: 'Suelo', v: `${d.suelo.toFixed(1)} % → suelo_raw ${sueloRaw} (el dashboard vuelve a mostrar ${d.suelo.toFixed(1)} %)` },
+      ],
+    },
+  ]
+  return {
+    modo: 'radio', tema: `radio ${d.mac}`, transporte: 'esp-now', via: 'concentrador', saltos: null,
+    enElCable: { caracteres: d.bytes, muestra: `${d.ivHex}…` },
+    pasos,
+    mensaje: { bytes: 64, plano: JSON.stringify(campos), campos },
+    respuesta: { http: 0, bytesClaro: 0, caracteresCifrados: 0 },
   }
 }

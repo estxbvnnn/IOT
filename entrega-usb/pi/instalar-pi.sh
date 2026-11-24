@@ -141,7 +141,7 @@ if [ ! -f .env ]; then
     echo "MQTT_USER=nodo"
     echo "MQTT_PASS=$(gen)"
     echo "MQTT_AES_KEY=$(openssl rand -hex 32)"
-    echo "MQTT_CIFRADO=permitir"
+    echo "MQTT_CIFRADO=exigir-rsa"   # solo mensajes rsa1: (un mensaje sin cifrar o en Base64 se descarta: ver npm run simular-ataques)
     echo "POSTGRES_PASSWORD=$(gen)"
     echo "IOT_APP_PASSWORD=$(gen)"
     echo "APP_SECRET=$(openssl rand -base64 48 | tr -d '/+=\n')"

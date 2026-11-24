@@ -29,7 +29,7 @@ const RE_CODIGO = /^([A-Z][A-Z0-9_]{2,})(?=\s|$)/
 const RE_PREFIJO = /^([A-Za-z]{3,10}):\s/
 const RE_NODO = /\bnodo-[0-9a-f]{6}\b/i
 const RE_ERROR = /ERROR|NO_RESPONDE|FALLO|CAIDA|CAÍDA/
-const RE_AVISO = /RECHAZ|DESCART|DESCONECT|SIN_SENAL|SIN_RESPUESTA|DESACTIVADO|VENCID|FALLIDO/
+const RE_AVISO = /RECHAZ|DESCART|DESCONECT|SIN_SENAL|SIN_RESPUESTA|DESACTIVADO|VENCID|FALLIDO|INVALIDO/
 
 /** Convierte una línea de consola en un evento. Reconoce «CODIGO texto» y «PREFIJO: texto» (MALLA:, MQTT:, HTTP:…). */
 export function lineaAEvento(fuente: Fuente, linea: string): EventoSistema {

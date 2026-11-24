@@ -26,6 +26,7 @@
     "aws:mock": "tsx scripts/aws-mock.ts",
     "puente": "tsx scripts/puente-serie.ts",
     "simular-malla": "tsx scripts/simular-malla.ts",
+    "simular-ataques": "tsx scripts/simular-ataques.ts",
     "sync:bootstrap": "tsx scripts/sync-bootstrap.ts",
     "api:key": "tsx scripts/api-key.ts",
     "e2e": "tsx scripts/e2e.ts",

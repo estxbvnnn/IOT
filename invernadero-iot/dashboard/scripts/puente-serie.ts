@@ -68,6 +68,18 @@ function conectar(path: string): Promise<void> {
         return
       }
       if (l.kind === 'log') { if (VERBOSE && l.texto.trim()) log(`ESP: ${l.texto}`); return }
+      if (l.kind === 'cifra') {   // paquete de OTRO grupo abierto por el concentrador: a la página «Sistema» (sin claves: solo valores públicos)
+        fetch(`${GATEWAY}/evento`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fuente: 'cifrado', radio: l.datos }), signal: AbortSignal.timeout(2000),
+        }).catch(() => undefined)
+        return
+      }
+      if (l.kind === 'cifra_fallo') {
+        const mac = typeof l.datos.mac === 'string' ? l.datos.mac : '?'
+        const id = /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(mac) ? `nodo-${mac.split(':').slice(3).join('').toLowerCase()}` : mac
+        log(`CIFRADO_RADIO_FALLIDO ${id} (${String(l.datos.nombre ?? '?').slice(0, 40)}): llegó un paquete de otro grupo que no se pudo abrir (¿cifrado con otra clave pública o directorio distinto?)`)
+        return
+      }
       log(`TRAMA_RX nodo-${l.origen} seq ${l.seq}: llegó por radio (${l.saltos} salto(s), la oyó ${l.via}) → la subo a la pasarela`)
       cola = cola.then(async () => {
         const r = await procesarRx(l, GATEWAY)

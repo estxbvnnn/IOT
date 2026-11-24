@@ -1296,6 +1296,12 @@ static void socioEntregar(int idx, const MensajeMesh& m) {
 #endif
 }
 
+#if ROL_CONCENTRADOR
+/* Para la pagina «Sistema» del dashboard: el puente reenvia estas lineas a la pasarela. Solo van valores PUBLICOS del paquete
+   (IV y primeros bytes de la clave envuelta y del cifrado, capturados ANTES de abrirlo) y los campos ya descifrados; nunca la clave. */
+static void hexA(char* out, const uint8_t* b, size_t n) { static const char H[] = "0123456789abcdef"; for (size_t i = 0; i < n; i++) { out[2 * i] = H[b[i] >> 4]; out[2 * i + 1] = H[b[i] & 15]; } out[2 * n] = 0; }
+static void macA(char* out, const uint8_t* m) { snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]); }
+#endif
 /* En el bucle: abre lo que otros grupos me mandaron (el RSA-1024 privado tarda unos 100-300 ms en el ESP8266). */
 static void atenderSocios() {
   for (uint8_t k = 0; k < SOC_N; k++) {
@@ -1308,7 +1314,28 @@ static void atenderSocios() {
     char nombre[41];
     socioNombre(idx, nombre, sizeof(nombre));
     static MensajeMesh m;
-    if (!socioDescifrar(&p, &m)) { Serial.printf("[SOCIOS] << %s: no pude abrirlo (¿cifrado con otra clave publica?)\n", nombre); continue; }
+#if ROL_CONCENTRADOR
+    char sIv[33], sClave[17], sCt[17], sMac[18];                                  // valores publicos: se copian ANTES de descifrar (se descifra en el mismo lugar)
+    hexA(sIv, p.iv, 16); hexA(sClave, p.clave_aes_cifrada, 8); hexA(sCt, p.payload_aes256, 8); macA(sMac, p.mac_origen);
+    const uint8_t ttl = p.ttl_saltos;
+    const uint32_t t0 = millis();
+#endif
+    if (!socioDescifrar(&p, &m)) {
+      Serial.printf("[SOCIOS] << %s: no pude abrirlo (¿cifrado con otra clave publica?)\n", nombre);
+#if ROL_CONCENTRADOR
+      Serial.printf("@CIFRA_FALLO {\"mac\":\"%s\",\"nombre\":\"%s\"}\n", sMac, nombre);
+#endif
+      continue;
+    }
+#if ROL_CONCENTRADOR
+    {
+      const float t = isnan(m.temperatura) ? 0.0f : m.temperatura, h = isnan(m.humedad_aire) ? 0.0f : m.humedad_aire, sp = isnan(m.humedad_suelo) ? 0.0f : m.humedad_suelo;
+      Serial.printf("@CIFRA {\"mac\":\"%s\",\"nombre\":\"%s\",\"ttl\":%u,\"bytes\":%u,\"rsa_bits\":%u,\"ms\":%lu,\"clave\":\"%s\",\"iv\":\"%s\",\"ct\":\"%s\","
+                    "\"tipo\":%u,\"seq\":%lu,\"temp\":%.1f,\"hum\":%.1f,\"suelo\":%.1f,\"bomba\":%u,\"fan\":%u}\n",
+                    sMac, nombre, (unsigned)ttl, (unsigned)sizeof(PaqueteMeshCifrado), (unsigned)(RSA_MOD_BYTES * 8), (unsigned long)(millis() - t0), sClave, sIv, sCt,
+                    (unsigned)m.tipo, (unsigned long)m.id_paquete, (double)t, (double)h, (double)sp, m.bomba_on ? 1u : 0u, m.fan_on ? 1u : 0u);
+    }
+#endif
 #if ROL_CONCENTRADOR
     if (m.tipo == 3) {                                                           // ACK de una orden que le envie (MSG_ACK)
       if (soc_ord[idx].pend && strncmp(m.command_id, soc_ord[idx].id, 39) == 0) socioConfirmar(idx, m.bomba_on, true);

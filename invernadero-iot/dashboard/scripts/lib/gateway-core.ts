@@ -31,6 +31,8 @@ export interface GatewayOptions {
   eventos?: Eventos
   /** Líneas de registro que mandan otros programas de la cadena (el puente USB del PC) por POST /evento. */
   onEvento?: (fuente: 'puente', linea: string) => void
+  /** Paquete de radio de OTRO grupo abierto por el concentrador (POST /evento {fuente:'cifrado', radio:{…}}); se valida al recibirlo. */
+  onRadio?: (datos: unknown) => void
 }
 
 const json = (res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
@@ -56,7 +58,7 @@ export class Gateway {
   private ultimoAvisoBase = 0
 
   constructor(opts: GatewayOptions) {
-    this.o = { now: () => Date.now(), log: () => undefined, abierto: false, eventos: undefined, onEvento: undefined, ...opts } as Required<GatewayOptions>
+    this.o = { now: () => Date.now(), log: () => undefined, abierto: false, eventos: undefined, onEvento: undefined, onRadio: undefined, ...opts } as Required<GatewayOptions>
   }
 
   /**
@@ -158,8 +160,9 @@ export class Gateway {
     const body = await this.readBody(req)
     if (body === null) return json(res, 413, { ok: false, error: 'too_large' })
     try {
-      const j = JSON.parse(body) as { fuente?: unknown; linea?: unknown }
+      const j = JSON.parse(body) as { fuente?: unknown; linea?: unknown; radio?: unknown }
       if (j.fuente === 'puente' && typeof j.linea === 'string' && j.linea.trim()) this.o.onEvento?.('puente', j.linea.slice(0, 600))
+      if (j.fuente === 'cifrado' && j.radio && typeof j.radio === 'object') this.o.onRadio?.(j.radio)
     } catch { /* se ignora: es solo registro */ }
     return json(res, 200, { ok: true })
   }

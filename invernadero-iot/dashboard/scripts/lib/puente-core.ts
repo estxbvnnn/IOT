@@ -21,7 +21,14 @@ export interface RxLinea {
   via: string
   mensaje: string
 }
-export type Linea = RxLinea | { kind: 'hola'; nombre: string } | { kind: 'log'; texto: string }
+export type Linea =
+  | RxLinea
+  | { kind: 'hola'; nombre: string }
+  | { kind: 'log'; texto: string }
+  /** «@CIFRA {json}»: el concentrador abrió un paquete de OTRO grupo; trae valores públicos del paquete y los campos descifrados. */
+  | { kind: 'cifra'; datos: Record<string, unknown> }
+  /** «@CIFRA_FALLO {json}»: llegó un paquete de otro grupo que el concentrador no pudo abrir. */
+  | { kind: 'cifra_fallo'; datos: Record<string, unknown> }
 
 const HEX = /^[0-9a-f]{6,8}$/
 const MENSAJE = /^rsa1:[A-Za-z0-9+/]+={0,2}$/
@@ -33,6 +40,14 @@ export function parseLinea(raw: string): Linea {
   if (!line.startsWith('@')) return { kind: 'log', texto: line }
   const p = line.split(' ')
   if (p[0] === '@HOLA' && p[1]) return { kind: 'hola', nombre: p[1].slice(0, 40) }
+  if ((p[0] === '@CIFRA' || p[0] === '@CIFRA_FALLO') && line.length <= 1024) {
+    try {
+      const datos = JSON.parse(line.slice(p[0].length + 1)) as unknown
+      if (datos && typeof datos === 'object' && !Array.isArray(datos)) {
+        return p[0] === '@CIFRA' ? { kind: 'cifra', datos: datos as Record<string, unknown> } : { kind: 'cifra_fallo', datos: datos as Record<string, unknown> }
+      }
+    } catch { /* línea cortada por el cable: queda como registro */ }
+  }
   if (p[0] === '@RX' && p.length === 7) {
     const [, origen, seq, intento, saltos, via, mensaje] = p as [string, string, string, string, string, string, string]
     const nseq = Number(seq), nint = Number(intento), nsal = Number(saltos)

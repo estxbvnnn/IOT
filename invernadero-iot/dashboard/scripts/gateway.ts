@@ -27,6 +27,7 @@ import { createHash, createPrivateKey, createPublicKey } from 'node:crypto'
 import { type Politica, bytesRsa, claveDesdeHex } from './lib/mqtt-crypto'
 import { appDb } from './lib/scriptenv'
 import { RegistroSistema } from './lib/sistema-eventos'
+import { armarDetalleRadio, nodoDeMac, validarRadio } from '../src/lib/sistema/cripto'
 import { handleIngest } from '../src/lib/services/ingest'
 
 const stamp = () => new Date().toISOString().replace('T', ' ').slice(0, 19)
@@ -41,7 +42,16 @@ registro.conectar(db)
 const abierto = ['1', 'true', 'si', 'sí'].includes((process.env.ACEPTAR_NODOS_NUEVOS ?? '').trim().toLowerCase())
 if (abierto) log('MODO ABIERTO (pruebas): se aceptan nodos con cualquier identificador y se dan de alta solos. NO usar en producción.')
 const eventos = new Eventos({ log })
-const gw = new Gateway({ ingest: (input) => handleIngest(db, input), log, abierto, eventos, onEvento: (fuente, linea) => registro.linea(fuente, linea) })
+const gw = new Gateway({ ingest: (input) => handleIngest(db, input), log, abierto, eventos, onEvento: (fuente, linea) => registro.linea(fuente, linea),
+  onRadio: (x) => {
+    const d = validarRadio(x)
+    if (!d) { log('CIFRADO_RADIO_INVALIDO el puente mandó un paquete de radio con datos fuera de rango: se ignora'); return }
+    registro.push({
+      fuente: 'cifrado', nivel: 'info', codigo: 'CIFRADO_RADIO', nodo: nodoDeMac(d.mac),
+      mensaje: `${nodoDeMac(d.mac)}: radio de ${d.nombre} · RSA-${d.rsaBits} + AES-256-CBC · ${d.bytes} bytes → 64 bytes descifrados en el concentrador (${d.ms} ms)`,
+      detalle: armarDetalleRadio(d) as unknown as Record<string, unknown>,
+    })
+  } })
 
 const server = gw.server()
 server.listen(port, '0.0.0.0', () => log(`Pasarela escuchando en el puerto ${port} · base local ${process.env.DATABASE_HOST ?? '?'}`))

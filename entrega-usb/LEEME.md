@@ -3,7 +3,7 @@
 ```
 multigrupo/    firmware de las placas (concentrador y nodo), siempre con el directorio de MAC de los grupos → ver multigrupo/LEEME.md
 leer-mac/      sketch que SOLO muestra la MAC de la placa (para armar el directorio entre grupos en la sala)
-pc/            concentrador conectado al PC Windows (alternativa a conectarlo a la Pi)
+pc/            concentrador en el PC Windows, revision previa (revisar-todo) y demo de ataques
 pi/            lo que se instala en la Raspberry Pi (Docker)
 desplegar-pi.ps1     instala la Pi desde un PC Windows por SSH
 aws-consultas.md     consultas para comprobar los datos en AWS
@@ -71,10 +71,21 @@ cd <USB>\ENTREGA-USB\pc
 2. «Regar ahora» (20 s) → llega a *Ejecutada* y la bomba gira.
 3. AWS (CloudShell): consultas en `aws-consultas.md` (en esta misma carpeta). Antes de presentar: `truncate iot_lecturas, iot_lotes;`.
 
+## Antes de presentar (2 comandos, desde el PC)
+```powershell
+cd <USB>\ENTREGA-USB\pc
+.\revisar-todo.bat      # OK / AVISO / FALLA de toda la cadena: PC, Pi, concentrador, servicios de la Pi, hora, disco y AWS
+.\demo-ataques.bat      # manda 6 ataques a la Pi y muestra que los 6 se bloquean (luego: Sistema → Registros → Avisos)
+```
+Ambos buscan la Pi solos (o `-PiIp 192.168.137.x`). `revisar-todo` entra a la Pi por SSH con la llave que instaló `desplegar-pi.ps1` (sin clave); `-SinSsh` lo omite. `demo-ataques` necesita haber abierto una vez el lanzador del concentrador (instala las dependencias).
+
+**Cifrado obligatorio:** la Pi solo acepta mensajes `rsa1:` (`MQTT_CIFRADO=exigir-rsa`, lo escribe el instalador). Antes aceptaba también texto claro y Base64: un intruso podía crear invernaderos falsos (comprobado con `demo-ataques`). Nuestro nodo y los datos de otros grupos llegan siempre como `rsa1:`, no les afecta. Si la Pi ya estaba instalada sin `-Limpiar`, cambie esa línea en `~/florasense/.env` y `docker compose up -d gateway`.
+
 ## Página «Sistema» del dashboard (cifrado, conexiones y registros)
 Menú **Sistema** (mismo permiso que la Bitácora). Se actualiza sola cada 5 s y tiene tres vistas:
 - **Cifrado y datos:** por cada mensaje REAL que llega de un nodo (nuestro o de otro grupo): lo que viajó cifrado (RSA-2048 + AES-256-GCM), las 4 partes del sobre (clave envuelta, nonce, texto cifrado, etiqueta), la clave de sesión recuperada (solo su huella), la verificación de la etiqueta, el **mensaje final** con sus campos y la respuesta que vuelve cifrada. Nunca muestra claves ni tokens.
-- **Conexiones:** actividad de cada sistema (puente USB, pasarela, malla, AWS, Supabase) y de cada nodo en las últimas 24 h.
+  Para los nodos de **otro grupo** (Víctor) aparece además el **tramo de radio**: su paquete de 221 bytes (RSA-1024 + AES-256-CBC), cómo lo abre nuestro concentrador con nuestra clave privada, los 64 bytes descifrados y la conversión a nuestra trama. Lo informa el concentrador (línea `@CIFRA` por USB) → **requiere el concentrador reflasheado con el sketch de este USB**.
+- **Conexiones:** diagrama en vivo de la cadena (nodos → malla → concentrador → pasarela → base → AWS / Supabase) con una luz por tramo, y la actividad de cada sistema y de cada nodo en las últimas 24 h.
 - **Registros:** todos los eventos de todos los sistemas, con filtros por sistema, nivel y nodo. El puente del PC manda sus líneas a la pasarela (`POST /evento`), así que también salen aquí. Se guardan ≈5 000 eventos (se recorta solo).
 
 ## Ver qué pasa (logs y diagnóstico)

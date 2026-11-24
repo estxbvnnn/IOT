@@ -37,7 +37,7 @@ export async function listarEventos(db: Db, f: FiltroEventos = {}): Promise<{ ro
   const rows = await db<Fila[]>`
     select id, ts, source, level, code, node, message
       from iot.system_events
-     where code <> 'CIFRADO_RX'
+     where code not in ('CIFRADO_RX', 'CIFRADO_RADIO')
        and (${f.beforeId ?? null}::bigint is null or id < ${f.beforeId ?? null})
        and (${fuente}::text is null or source = ${fuente})
        and (${nivel}::text is null or level = ${nivel})
@@ -56,7 +56,7 @@ export async function listarCifrado(db: Db, limit = 12, nodo?: string): Promise<
   const rows = await db<(Fila & { detail: DetalleCifrado | null })[]>`
     select id, ts, source, level, code, node, message, detail
       from iot.system_events
-     where code = 'CIFRADO_RX' and (${n}::text is null or node ilike ${n})
+     where code in ('CIFRADO_RX', 'CIFRADO_RADIO') and (${n}::text is null or node ilike ${n})
      order by id desc
      limit ${Math.min(Math.max(limit, 1), 50)}`
   return rows.map((r) => ({ id: Number(r.id), ts: r.ts.toISOString(), nodo: r.node, mensaje: r.message, detalle: r.detail }))
@@ -84,4 +84,52 @@ export async function resumenSistema(db: Db): Promise<ResumenSistema> {
     }),
     nodos: n.map((r) => ({ nodo: r.node, tramas: Number(r.tramas), ultimo: r.ultimo.toISOString(), modo: r.modo })),
   }
+}
+
+export type Luz = 'verde' | 'amarillo' | 'rojo' | 'gris'
+export interface Tramo { clave: string; titulo: string; detalle: string; luz: Luz; ultimo: string | null; codigo: string | null }
+
+const MALOS = /ERROR|DESCONECTADO|SIN_SENAL|NO_RESPONDE|FALLIDO|CAIDA/
+const APAGADOS = /DESACTIVAD/
+
+/**
+ * Estado de cada tramo de la cadena para el diagrama en vivo, según el ÚLTIMO evento de cada sistema:
+ * verde = actividad reciente y sin error · amarillo = sin actividad hace rato · rojo = el último evento es un error · gris = sin datos o desactivado.
+ */
+export async function estadoCadena(db: Db, ahoraMs = Date.now()): Promise<Tramo[]> {
+  const ult = await db<{ source: string; code: string; level: string; ts: Date; message: string }[]>`
+    select distinct on (source) source, code, level, ts, message
+      from iot.system_events
+     where code not in ('RESUMEN', 'LOG')
+     order by source, id desc`
+  const nodo = await db<{ ts: Date | null; nodos: string }[]>`
+    select max(ts) as ts, count(distinct node) as nodos from iot.system_events
+     where code in ('CIFRADO_RX', 'CIFRADO_RADIO') and ts > now() - interval '5 minutes'`
+  const de = (s: string) => ult.find((u) => u.source === s) ?? null
+  const edad = (t: Date | null | undefined) => (t ? (ahoraMs - t.getTime()) / 1000 : Infinity)
+  const luzDe = (e: { code: string; ts: Date } | null, frescoS: number): Luz => {
+    if (!e) return 'gris'
+    if (APAGADOS.test(e.code)) return 'gris'
+    if (MALOS.test(e.code)) return 'rojo'
+    return edad(e.ts) <= frescoS ? 'verde' : 'amarillo'
+  }
+  const t = (clave: string, titulo: string, detalle: string, e: { code: string; ts: Date } | null, luz: Luz): Tramo =>
+    ({ clave, titulo, detalle, luz, ultimo: e?.ts.toISOString() ?? null, codigo: e?.code ?? null })
+
+  const n = nodo[0]
+  const nodosLuz: Luz = !n?.ts ? 'gris' : edad(n.ts) <= 30 ? 'verde' : 'amarillo'
+  const radio = de('malla') ?? de('cifrado')
+  const puente = de('puente')
+  const pasarela = de('pasarela')
+  const uplink = de('uplink')
+  const sync = de('sync')
+  return [
+    { clave: 'nodos', titulo: 'Nodos', detalle: n?.ts ? `${n.nodos} nodo(s) enviando (5 min)` : 'ningún nodo en los últimos 5 min', luz: nodosLuz, ultimo: n?.ts?.toISOString() ?? null, codigo: null },
+    t('malla', 'Malla de radio', 'ESP-NOW canal 6 · otros grupos RSA-1024', radio, luzDe(radio, 30)),
+    t('puente', 'Concentrador + puente', 'USB del PC → POST a la pasarela', puente, luzDe(puente, 120)),
+    t('pasarela', 'Pasarela (Pi)', 'descifra RSA-2048 + AES-GCM', pasarela, luzDe(pasarela, 120)),
+    { clave: 'base', titulo: 'Base de datos', detalle: 'PostgreSQL local de la Pi', luz: 'verde', ultimo: new Date(ahoraMs).toISOString(), codigo: null },
+    t('uplink', 'Nube AWS', 'cada 5 s, cifrado con la clave de AWS', uplink, luzDe(uplink, 600)),
+    t('sync', 'Supabase', 'copia cada 5 min', sync, luzDe(sync, 900)),
+  ]
 }
