@@ -155,6 +155,9 @@
 /* Con el directorio NUEVO este nodo usa su MAC REAL (FC:F5:C4:AA:64:90, [3] INVERNADERO_3): ya no se suplanta ninguna MAC.
    Solo si se vuelve al directorio VIEJO (INVERNADERO_3 = A4:CF:12:FE:F2:CC) habria que descomentar la linea de abajo.
 // #define MAC_SUPLANTADA {0xA4, 0xCF, 0x12, 0xFE, 0xF2, 0xCC} */
+/* Esta placa NO es la original (98:F4:AB:F6:60:5E): se presenta con la MAC de [3] INVERNADERO_3 del directorio de Victor (su clave privada es la de clave_privada_nodo.h).
+   Con la placa original (FC:F5:C4:AA:64:90) borre o comente la linea de abajo. NUNCA dos placas encendidas con la misma MAC. */
+#define MAC_SUPLANTADA {0xFC, 0xF5, 0xC4, 0xAA, 0x64, 0x90}
 /* A quien envia mis lecturas en el formato de la calculadora:  1 = solo a los concentradores de los demas (como el firmware de Victor),
    2 = a TODAS las demas placas del directorio (los nodos receptores las reenvian a su concentrador). */
 #define SOCIOS_DESTINOS 1
@@ -640,7 +643,7 @@ static float leerFlujo() { return aleatorio(1.2f, 2.4f); }
 #define PIN_SDA           4
 #define PIN_SCL           5
 #define BH1750_DIR       0x23
-#define RELE_ACTIVO_EN_BAJO  true    // como el Invernadero_3.ino: el rele de la bomba es activo en BAJO
+#define RELE_ACTIVO_EN_BAJO  false   // el modulo de rele de ESTE nodo es activo en ALTO (con true quedaba encendido en reposo: LED prendido y motor girando). true = modulos activos en BAJO
 #define NIVEL_RELE_OFF   (RELE_ACTIVO_EN_BAJO ? HIGH : LOW)
 /* Sensor de suelo: 0 = real (YL-38/YL-69 en A0) · 1 = SIMULADO (por defecto: no hay sensor) · 2 = NULO (sin sensor, no riega solo). */
 #define SUELO_MODO               0   // 0 = sensor REAL YL-38/YL-69 (VCC en D7, AO en A0). Con 2 = sin sensor: riego solo manual
@@ -719,7 +722,7 @@ static void iniciarSensores() {
 
 /* ------------------------------ Riego automatico local (reglas de nododefinitivo.ino) ------------------------------ */
 /* Valores de ARRANQUE. En cuanto llega la respuesta del servidor, manda su `cfg` (los umbrales y tiempos del dashboard). */
-#define RIEGO_AUTO        1        // 0 = nunca riega solo (solo mide)
+#define RIEGO_AUTO        0        // 0 = nunca riega solo (solo mide). Es el valor de ARRANQUE: el riego automatico solo se activa cuando el servidor lo manda (cfg auto=1), asi al encender no riega antes de saber que dice el dashboard
 #define SUELO_ON           700      // suelo_raw >= esto: SECO -> regar
 #define SUELO_OFF          500      // suelo_raw <= esto: ya esta humedo -> parar
 #define SUELO_SAT          300      // suelo_raw <  esto: SATURADO -> no regar
@@ -814,6 +817,7 @@ static void aplicarCfgServidor(const char* ini, const char* fin) {
   if (!ok) { Serial.println("[CFG] configuracion del servidor INVALIDA: se ignora"); return; }
   cfg_soil_on = (int)son; cfg_soil_off = (int)soff; cfg_soil_sat = (int)ssat; cfg_temp_max = (float)tmax;
   cfg_pump_max_s = (uint32_t)pmax; cfg_wait_s = (uint32_t)wait; cfg_auto = au;
+  if (!cfg_auto && bomba && !bomba_manual_ms) bombaApagar("riego automatico desactivado");   // lo apagaron en el dashboard: corta el riego automatico en curso
   if (cfg_interval_s > 0) cfg_interval_s = (uint32_t)inter;
   if (numEn(ini, fin, "ver", v) && (uint32_t)v != cfg_ver) {
     cfg_ver = (uint32_t)v;
