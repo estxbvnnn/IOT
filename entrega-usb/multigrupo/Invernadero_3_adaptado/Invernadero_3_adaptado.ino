@@ -160,7 +160,7 @@
 #define MAC_SUPLANTADA {0xFC, 0xF5, 0xC4, 0xAA, 0x64, 0x90}
 /* A quien envia mis lecturas en el formato de la calculadora:  1 = solo a los concentradores de los demas (como el firmware de Victor),
    2 = a TODAS las demas placas del directorio (los nodos receptores las reenvian a su concentrador). */
-#define SOCIOS_DESTINOS 1
+#define SOCIOS_DESTINOS 2   /* 2: tambien a los nodos de los otros grupos (INVERNADERO_1/2, CONC_GRUPO4), no solo al CONCENTRADOR de Victor */
 #if SOCIOS_ACTIVO
 static_assert(MESH_WIFI_CHANNEL == CANAL, "el directorio dice otro canal: CANAL de este sketch debe ser el MISMO (calculadora y .ino)");
 static_assert(RSA_MOD_BYTES == 128, "use RSA-1024 en la calculadora: con 2048 el paquete no cabe en ESP-NOW (250 bytes)");
