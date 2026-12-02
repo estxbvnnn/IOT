@@ -1,0 +1,83 @@
+<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CUARTA ENTREGA PROYECTO INVERNADEROS</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f5;color:#172c29;font:15px system-ui,sans-serif}header{background:#123b34;color:white;padding:28px max(24px,calc((100vw - 1350px)/2));display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}h1{font-size:25px;margin:0 0 6px}header p{margin:0;color:#b8d7cf}main{max-width:1400px;margin:auto;padding:24px}.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:24px}.summary div,.node{background:white;border:1px solid #dce5e0;border-radius:14px;padding:18px}.summary strong{display:block;font-size:30px;margin-top:6px}.muted,small{color:#62766f}.nodes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr));gap:18px}.node{border-top:4px solid #26936b}.node.off{border-top-color:#c35645}.node-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}.node h2{margin:3px 0;font-size:21px}.tag{font-size:12px;font-weight:700;background:#e1f5e9;color:#14643e;padding:6px 10px;border-radius:30px;white-space:nowrap}.off .tag{background:#fbe8e4;color:#a33f30}.metrics{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:18px 0}.metric{border:1px solid #e1e8e4;border-radius:10px;padding:12px;min-width:0}.metric b{display:block;font-size:23px;margin-top:6px;overflow-wrap:anywhere}.metric small{font-size:12px;font-weight:400}.metric span{color:#62766f;font-size:12px}.details{display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12px;border-top:1px solid #e1e8e4;padding-top:12px}.details b{display:block;margin-top:3px}button,select,input{font:inherit;border:1px solid #cad8d1;background:white;border-radius:8px;padding:9px;color:#183b31}.toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:16px}.notice{padding:14px;background:#fff0d5;border-radius:8px;margin-bottom:15px}.empty{padding:25px;background:white;border-radius:12px}footer{margin-top:25px;font-size:12px;color:#62766f}.hidden{display:none}
+
+.summary .summary-item{display:flex;align-items:center;gap:14px}.summary-icon,.node-icon{display:grid;place-items:center;flex:0 0 42px;height:42px;border-radius:11px;background:#edf5f1;color:#226b55}.summary-icon svg,.node-icon svg{width:25px;height:25px}.summary-item.online .summary-icon{background:#e4f5ea;color:#137447}.summary-item.offline .summary-icon,.off .node-icon{background:#fbe9e7;color:#b42318}.summary-item.clock .summary-icon{background:#e9eff9;color:#315c9d}.node-identity{display:flex;align-items:center;gap:10px;min-width:0}.node{display:flex;flex-direction:column;overflow:hidden}.node.hidden{display:none}.node-status{margin:18px -18px -18px;padding:15px 10px;background:#137447;color:#fff;display:flex;align-items:center;justify-content:center;gap:9px;font-size:13px;font-weight:750;letter-spacing:.3px;text-align:center;margin-top:auto}.node-status svg{width:22px;height:22px;flex-shrink:0}.off .node-status{background:#b42318}.details{margin-bottom:18px}.summary strong{font-variant-numeric:tabular-nums}@media(max-width:480px){.summary{grid-template-columns:1fr 1fr}.summary .summary-item{padding:12px;gap:8px;flex-wrap:wrap}.node-head{flex-wrap:wrap}}
+
+/* Alineación central de la telemetría de cada invernadero */
+.metric{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;min-height:94px}
+.metric span,.metric b{width:100%;text-align:center}
+.metric b{font-variant-numeric:tabular-nums}
+.details>div{text-align:center}
+</style></head><body><header><div><h1>CUARTA ENTREGA PROYECTO INVERNADEROS</h1><p style="font-size:1.1rem;font-weight:700">SEGURIDAD IOT - CIBERSEGURIDAD</p><p>Telemetría por invernadero | ESP-NOW → Concentrador (WiFi) → API en la nube (AWS)</p></div></header><main>
+<div class="summary">
+<div class="summary-item network"><span class="summary-icon"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/><path d="M12 8v4M5 16v-4h14v4"/></svg></span><section><small>Invernaderos detectados</small><strong id="s-total">–</strong></section></div>
+<div class="summary-item online"><span class="summary-icon"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg></span><section><small>En línea</small><strong id="s-on" style="color:#168052">–</strong></section></div>
+<div class="summary-item offline"><span class="summary-icon"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/></svg></span><section><small>Sin comunicación</small><strong id="s-off" style="color:#b54d3c">–</strong></section></div>
+<div class="summary-item clock"><span class="summary-icon"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><section><small>Última actualización (Chile)</small><strong id="s-hora" style="font-size:23px">–</strong></section></div>
+</div>
+<div class="toolbar"><h2 style="margin:0;font-size:19px">Invernaderos registrados</h2><div><input id="search" placeholder="Buscar nombre, número o MAC" aria-label="Buscar invernadero"> <select id="filter" aria-label="Estado"><option value="all">Todos</option><option value="online">En línea</option><option value="offline">Sin comunicación</option></select> <button id="refrescar">Actualizar</button></div></div>
+<p id="aviso" class="notice hidden"></p>
+<div class="nodes" id="nodes"></div><p id="noresults" class="empty hidden">No hay coincidencias con el filtro.</p>
+<footer>En línea: última recepción ≤ 35 s. RSSI corresponde al enlace Wi-Fi del concentrador con el router, no al enlace ESP-NOW. — indica dato no disponible. Solo se muestran nodos con telemetría almacenada. Voltaje, corriente y potencia son una <b>estimación</b> del firmware (el ESP8266 no tiene sensor de corriente). Los mensajes de los nodos llegan a la nube cifrados de extremo a extremo (RSA-2048 + AES-256-GCM) y viajan por HTTPS.</footer></main>
+<script>
+const ICON_HOME='<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21V9l9-6 9 6v12H3Z M12 21v-9 M12 16c-5 0-6-4-6-4 4-1 6 1 6 4Zm0-2c0-4 4-6 6-5 0 3-2 5-6 5Z"/></svg>';
+const ICON_OK='<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>';
+const ICON_NO='<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/></svg>';
+const $=id=>document.getElementById(id);
+const nf=(v,d)=>(v===null||v===undefined||Number.isNaN(Number(v)))?null:Number(v).toLocaleString('es-CL',{minimumFractionDigits:d,maximumFractionDigits:d});
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const val=(v,d,u)=>{const t=nf(v,d);return t===null?'—':esc(t)+(u?' <small>'+u+'</small>':'')};
+const tz='America/Santiago';
+const fFecha=iso=>new Date(iso).toLocaleString('es-CL',{timeZone:tz,day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+const fUp=s=>{if(s===null||s===undefined)return '—';s=Number(s);return Math.floor(s/86400)+'d '+String(Math.floor(s%86400/3600)).padStart(2,'0')+'h '+String(Math.floor(s%3600/60)).padStart(2,'0')+'m'};
+const fEdad=s=>s<120?s+' s':s<7200?Math.round(s/60)+' min':Math.round(s/3600)+' h';
+let datos=null;
+const search=$('search'),filter=$('filter');
+search.value=sessionStorage.getItem('ghSearch')||'';filter.value=sessionStorage.getItem('ghFilter')||'all';
+function tarjeta(n){
+  const on=n.en_linea, num=(n.node_id.match(/(\d+)$/)||[])[1]||'';
+  const m=(et,v)=>'<div class="metric"><span>'+et+'</span><b>'+v+'</b></div>';
+  const d=(et,v)=>'<div>'+et+'<b>'+v+'</b></div>';
+  const mac=n.mac?esc(n.mac):'—';
+  return '<article class="node '+(on?'':'off')+'" data-state="'+(on?'online':'offline')+'" data-search="'+esc((num+' '+n.node_id+' '+(n.mac||'')).toLowerCase())+'">'
+   +'<div class="node-head"><div class="node-identity"><span class="node-icon">'+ICON_HOME+'</span><div><small>NODO '+esc(n.node_id)+'</small><h2>'+(num?'Invernadero '+esc(num):esc(n.node_id))+'</h2><small>MAC: '+mac+'</small></div></div><span class="tag">● '+(on?'En línea':'Sin comunicación')+'</span></div>'
+   +(on?'':'<p class="muted">Últimas mediciones conocidas (no actuales).</p>')
+   +'<div class="metrics">'
+   +m('🌡 Temperatura',val(n.temperature,1,'°C'))+m('💧 Humedad',val(n.humidity,1,'%'))
+   +m('⚡ Corriente',val(n.current_ma,1,'mA'))+m('↯ Potencia',val(n.power_mw,1,'mW'))
+   +m('▣ RAM disponible',n.free_heap===null?'—':val(n.free_heap/1024,1,'KiB'))+m('◉ RSSI gateway',val(n.rssi,0,'dBm'))
+   +m('▦ Procesador',val(n.cpu_mhz,0,'MHz'))+m('◷ Uptime',fUp(n.uptime_s))
+   +'</div>'
+   +'<div class="details">'
+   +d('Voltaje',n.voltage===null?'—':esc(nf(n.voltage,2))+' V')+d('Canal Wi-Fi',n.channel===null?'—':esc(n.channel))
+   +d('Estado sensor',n.status?esc(n.status[0].toUpperCase()+n.status.slice(1)):'—')+d('Fragmentación RAM',n.heap_fragmentation===null?'—':esc(n.heap_fragmentation)+' %')
+   +d('Última comunicación',esc(fFecha(n.ultima_recepcion)))+d('Antigüedad del dato',esc(fEdad(n.edad_s)))
+   +d('Secuencia',n.sequence===null?'—':esc(n.sequence))+d('Boot ID',n.boot_id===null?'—':esc(Number(n.boot_id).toString(16)))
+   +d('Vecinos',n.neighbor_count===null?'—':esc(n.neighbor_count))+d('Mensajes reenviados',n.forwarded_messages===null?'—':esc(n.forwarded_messages))
+   +d('Firmware',n.firmware?esc(n.firmware):'—')+d('Suelo (raw) · bomba',(n.suelo_raw===null?'—':esc(n.suelo_raw))+' · '+(n.bomba===null?'—':(n.bomba?'ON':'OFF')))
+   +'</div>'
+   +'<div class="node-status">'+(on?ICON_OK+'<span>ACTIVO · RECIBIENDO TELEMETRÍA</span>':ICON_NO+'<span>SIN COMUNICACIÓN</span>')+'</div></article>';
+}
+function pintar(){
+  if(!datos)return;
+  const ns=datos.nodos, on=ns.filter(n=>n.en_linea).length;
+  $('s-total').textContent=ns.length;$('s-on').textContent=on;$('s-off').textContent=ns.length-on;
+  $('s-hora').textContent=new Date(datos.ahora).toLocaleTimeString('es-CL',{timeZone:tz,hour12:false});
+  $('nodes').innerHTML=ns.map(tarjeta).join('');
+  filtrar();
+}
+function filtrar(){
+  sessionStorage.setItem('ghSearch',search.value);sessionStorage.setItem('ghFilter',filter.value);
+  let n=0;document.querySelectorAll('.node').forEach(e=>{const show=e.dataset.search.includes(search.value.toLowerCase().trim())&&(filter.value==='all'||e.dataset.state===filter.value);e.classList.toggle('hidden',!show);if(show)n++});
+  $('noresults').classList.toggle('hidden',n>0||!document.querySelector('.node'));
+}
+async function cargar(){
+  try{
+    const r=await fetch('api/nodos',{cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    datos=await r.json();$('aviso').classList.add('hidden');pintar();
+  }catch(e){$('aviso').textContent='No se pudo leer la API ('+e.message+'). Se reintenta solo.';$('aviso').classList.remove('hidden');}
+}
+search.addEventListener('input',filtrar);filter.addEventListener('change',filtrar);$('refrescar').addEventListener('click',cargar);
+cargar();setInterval(cargar,3000);
+</script></body></html>

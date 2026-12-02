@@ -17,3 +17,12 @@ material-clase/docs/espnow.md
 
 # Foto del diagrama: la copia que se versiona es invernadero-iot/docs/diagrama-objetivo.jpeg
 /WhatsApp Image *.jpeg
+
+# Cuarta entrega: claves y configuracion local (WiFi, API key, clave privada de la nube y de las placas)
+cuarta-entrega/nube/private.pem
+cuarta-entrega/nube/node_modules/
+cuarta-entrega/nube/*.zip
+cuarta-entrega/firmware/*/config_local.h
+cuarta-entrega/firmware/*/clave_privada_nodo.h
+cuarta-entrega/firmware/bin/
+cuarta-entrega/.nube.env
