@@ -76,6 +76,19 @@ assert.equal((await procesarSocio({ body: '{}', headers: {}, db, apiKey })).stat
 assert.equal((await procesarSocio({ body: '{"nombre":"a b"}', headers: { 'x-api-key': apiKey }, db, apiKey })).status, 400)
 console.log('OK  /socio: guarda con suelo 77 % = raw 235 y rechaza sin clave o con nombre invalido')
 
+// 4b) pareja (nodo a nodo, JSON plano de la 4.a entrega: el que manda el firmware del companero por ESP-NOW)
+const pareja = '{"id":"GH-001","t":23.4,"h":61.2,"s":"OK","v":3.30,"i":84.5,"p":278.9,"fh":31200,"hf":9,"cpu":80,"up":125,"seq":12,"ch":6,"nb":1,"fw":3,"rssi":-58,"b":"B-1A2B3C-00FF","ver":"v4.0-esp8266-direct"}'
+r = await procesarSocio({ body: pareja, headers: { 'x-api-key': apiKey, 'x-peer-mac': 'aa:bb:cc:dd:ee:01' }, db, apiKey })
+assert.equal(r.status, 200)
+{ const f = filas.at(-1); const c = (n) => f[['node_id', 'mac', 'boot_id', 'firmware', 'temperature', 'humidity', 'status', 'voltage', 'current_ma', 'power_mw', 'free_heap', 'heap_fragmentation', 'cpu_mhz', 'uptime_s', 'sequence', 'channel', 'neighbor_count', 'forwarded_messages', 'rssi', 'suelo_raw', 'bomba', 'via', 'saltos', 'origen'].indexOf(n)]
+  assert.equal(c('node_id'), 'GH-001'); assert.equal(c('mac'), 'AA:BB:CC:DD:EE:01'); assert.equal(c('temperature'), 23.4); assert.equal(c('status'), 'operativo')
+  assert.equal(c('power_mw'), 278.9); assert.equal(c('free_heap'), 31200); assert.equal(c('sequence'), 12); assert.equal(c('forwarded_messages'), 3); assert.equal(c('rssi'), -58); assert.equal(c('origen'), 'pareja') }
+// claves largas, valores absurdos -> null, id invalido -> 400
+r = await procesarSocio({ body: JSON.stringify({ node_id: 'GH-002', temperature: 999, humidity: 50, voltage: 3.3, sequence: 1 }), headers: { 'x-api-key': apiKey }, db, apiKey })
+assert.equal(r.status, 200); assert.equal(filas.at(-1)[4], null); assert.equal(filas.at(-1)[5], 50)
+assert.equal((await procesarSocio({ body: '{"id":"x y","t":1}', headers: { 'x-api-key': apiKey }, db, apiKey })).status, 400)
+console.log('OK  /socio con el JSON de la pareja (claves cortas y largas): 22 campos, MAC del paquete, rangos validados')
+
 // 5) listado
 const dbL = { query: async () => ({ rows: [{ node_id: 'A', recibido_at: new Date(), edad_s: '5' }, { node_id: 'B', recibido_at: new Date(Date.now() - 90000), edad_s: '90' }] }) }
 const l = await listarNodos(dbL)

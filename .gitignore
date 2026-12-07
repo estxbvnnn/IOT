@@ -26,3 +26,4 @@ cuarta-entrega/firmware/*/config_local.h
 cuarta-entrega/firmware/*/clave_privada_nodo.h
 cuarta-entrega/firmware/bin/
 cuarta-entrega/.nube.env
+cuarta-entrega/paquete-parejas/

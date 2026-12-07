@@ -1,4 +1,19 @@
-# Cuarta entrega — Invernaderos IoT: del nodo a la nube, sin Raspberry
+# Cuarta entrega — Invernaderos IoT: nodo a nodo y a la nube, sin Raspberry
+
+> **MODO PRINCIPAL (nodo a nodo, igual que el compañero que ya presentó):** una sola placa por invernadero (`firmware/nodo/nodo.ino`, perfil 3 «nodo directo»).
+> Cada placa mide, **sube sola a la nube por WiFi/HTTPS** y **se habla con la placa pareja por ESP-NOW** (JSON plano corto, formato del profe: `id,t,h,s,v,i,p,fh,hf,cpu,up,seq,ch,nb,fw,rssi,b,ver`).
+> Lo que oye de la pareja lo sube también a la nube. **No hay concentrador ni Raspberry.** Lo de «concentrador» más abajo es el modo anterior (2 placas), que sigue compilando.
+>
+> ```
+> placa A (invernadero, sensores + WiFi) <--ESP-NOW JSON plano--> placa B (otro invernadero / compañero)
+>       | HTTPS POST /relay (cifrado rsa1)                              | HTTPS POST /relay
+>       +-----------> AWS API Gateway -> Lambda -> RDS <----------------+      (y cada una sube lo de su pareja a /socio/pareja)
+> ```
+> Cargar: `.\cargar-placas.ps1 -Ssid "WiFi" -Clave "clave" [-Nombre INVERNADERO_2] [-MacPareja AA:BB:CC:DD:EE:FF]` · Paquetes para compilar a mano (el tuyo y el del compañero):
+> `.\armar-paquete-parejas.ps1 -Ssid "WiFi" -Clave "clave"` → `paquete-parejas\mio\nodo` y `paquete-parejas\otro.zip`.
+> **Las dos placas deben estar en el MISMO WiFi** (ESP-NOW usa el canal del router). Sin `-MacPareja` se hablan por broadcast (también funciona).
+> **Pendiente de la nube (2-dic noche):** el dominio de la API dejó de existir (el lab de AWS Academy se reinició): hay que recrear/desplegar la nube con credenciales nuevas
+> (`invernadero-iot/aws/todo.sh` y luego `bash nube/desplegar-nube.sh`), actualizar `.nube.env` (URL y API key) y regenerar los paquetes.
 
 El profe pidió: un solo coordinador que arme la red y se conecte directo a la nube; datos por invernadero según la infografía
 (`node_id, mac, boot_id, firmware, temperature, humidity, status, last_seen, voltage, current_ma, power_mw, free_heap,
@@ -22,12 +37,21 @@ nodo de otro grupo (INVERNADERO_1) --ESP-NOW (RSA-1024)--> el concentrador lo ab
 |---|---|
 | Nube completa en AWS real (HTTPS → Lambda → RDS → página) | `node simulador/simulador.mjs` (nodo + concentrador simulados) y `node nube/probar-nube.mjs`: HTTP 200, respuesta cifrada abierta, datos en `/api/nodos` |
 | Rechazos de seguridad | `node nube/probar-local.mjs` |
-| El JSON que arma el firmware lo entiende la nube (22 campos, 4 fragmentos ESP-NOW de 6 posibles) | `node nube/probar-formato-firmware.mjs` |
+| El JSON que arma el firmware lo entiende la nube (22 campos, 4 fragmentos ESP-NOW de 6 posibles) y el JSON corto de la pareja (195 B de 250, 18 claves del formato del profe) | `node nube/probar-formato-firmware.mjs`, `node nube/probar-local.mjs` |
 | Ruta de la Pi (`/ingest`) sigue viva | `invernadero-iot/aws/probar.mjs` → 200 / 403 / 400 |
-| Los firmwares compilan (concentrador WiFi 64 % RAM estática, ConcentradorUSB 67 %, nodo 66 %) | `.\cargar-placas.ps1 -Placa Ambas -SoloCompilar` |
+| Los firmwares compilan (nodo directo 61 % RAM estática; modo 2 placas: concentrador 64 %, ConcentradorUSB 67 %) y el paquete del compañero compila tal cual se entrega | `.\cargar-placas.ps1 -SoloCompilar`, `-Placa Ambas -SoloCompilar` |
 | **NO probado en hardware** | no había placas: el TLS del ESP8266 (memoria libre ~28 KB, buffer 6 KB), el canal WiFi y el alcance ESP-NOW se verifican al cargar (ver «Si algo falla») |
 
-## Día de la entrega (en orden)
+## Día de la entrega — nodo a nodo (en orden)
+
+1. Nube arriba (ver «Pendiente de la nube») y `.nube.env` al día. Encender el lab de AWS Academy.
+2. `.\armar-paquete-parejas.ps1 -Ssid "WiFiDeLaSala" -Clave "clave" [-NombreOtro INVERNADERO_2]` y mandar `paquete-parejas\otro.zip` al compañero (lleva su `LEEME-CARGAR.txt`).
+3. Cada uno carga su placa (Arduino IDE → `nodo
+odo.ino`, o `.\cargar-placas.ps1 -Ssid ... -Clave ...`). Monitor serie 115200: `WiFi OK`, `>> envio`, `<< respuesta recibida (servidor, directo): HTTP 200`, `PAREJA >> ...`, `<< PAREJA aa:bb..: {...} -> nube HTTP 200`.
+4. En la página deben verse los dos invernaderos. Con el compañero del otro grupo (Víctor): su placa debe tener nuestra MAC en `PEER_MAC` (o broadcast) y estar en el mismo WiFi.
+5. Ensayo sin placas: `node simulador/simulador.mjs` (nuestro nodo por `/relay` + la pareja en formato corto por `/socio/pareja`).
+
+## Modo anterior de 2 placas (concentrador) — día de la entrega
 
 1. **Encender el laboratorio de AWS Academy** (Start Lab) y esperar el punto verde. Con el lab apagado todo responde HTTP 500.
    Comprobar: abrir la página (debe verse con 0 invernaderos) o `node nube/probar-nube.mjs` (borrar después, ver «Mantenimiento»).

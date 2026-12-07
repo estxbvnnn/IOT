@@ -134,6 +134,29 @@ export function normalizarSocio(j, gw) {
   }
 }
 
+/** Telemetria de la PAREJA (otro invernadero que habla nodo a nodo por ESP-NOW, JSON plano del formato de la 4.a entrega):
+ *  claves cortas {id,t,h,s,v,i,p,fh,hf,cpu,up,seq,ch,nb,fw,rssi,b,ver} o largas {node_id,temperature,humidity,...}. `mac` viene del paquete de radio. */
+export function normalizarPareja(j, mac, gw) {
+  if (!j || typeof j !== 'object') return null
+  const g = (c, l) => (j[c] !== undefined ? j[c] : j[l])
+  const id = g('id', 'node_id')
+  if (typeof id !== 'string' || !NOMBRE_RE.test(id)) return null
+  const txt = (v, max) => (typeof v === 'string' && v.length > 0 ? v.slice(0, max) : null)
+  const est = txt(g('s', 'status'), 20)
+  const rssi = ent(g('rssi', 'rssi'), -127, 0)
+  return {
+    node_id: id, mac: typeof mac === 'string' && MAC_RE.test(mac) ? mac.toUpperCase() : null,
+    boot_id: txt(g('b', 'boot_id'), 20), firmware: txt(g('ver', 'firmware'), 24) ?? 'pareja',
+    temperature: num(g('t', 'temperature'), -40, 85), humidity: num(g('h', 'humidity'), 0, 100),
+    status: est === null ? 'operativo' : (/^(ok|operativo)$/i.test(est) ? 'operativo' : est),
+    voltage: num(g('v', 'voltage'), 0, 60), current_ma: num(g('i', 'current_ma'), 0, 10000), power_mw: num(g('p', 'power_mw'), 0, 1e6),
+    free_heap: ent(g('fh', 'free_heap'), 0, 2 ** 31), heap_fragmentation: ent(g('hf', 'heap_fragmentation'), 0, 100), cpu_mhz: ent(g('cpu', 'cpu_mhz'), 0, 1000),
+    uptime_s: ent(g('up', 'uptime'), 0, 2 ** 40), sequence: ent(g('seq', 'sequence'), 0, 2 ** 53), channel: ent(g('ch', 'channel'), 0, 14) ?? gw.canal,
+    neighbor_count: ent(g('nb', 'neighbor_count'), 0, 255), forwarded_messages: ent(g('fw', 'forwarded_messages'), 0, 2 ** 40), rssi: rssi ?? gw.rssi,
+    suelo_raw: null, bomba: null, via: gw.via, saltos: gw.saltos, origen: 'pareja',
+  }
+}
+
 const COLS = ['node_id', 'mac', 'boot_id', 'firmware', 'temperature', 'humidity', 'status', 'voltage', 'current_ma', 'power_mw', 'free_heap',
   'heap_fragmentation', 'cpu_mhz', 'uptime_s', 'sequence', 'channel', 'neighbor_count', 'forwarded_messages', 'rssi', 'suelo_raw', 'bomba', 'via', 'saltos', 'origen']
 const SQL_INSERT = `insert into iot_telemetria (${COLS.join(',')}) values (${COLS.map((_, i) => '$' + (i + 1)).join(',')})`
@@ -180,7 +203,8 @@ export async function procesarSocio({ body, headers, db, apiKey }) {
   if (!claveOk(h, apiKey)) return { status: 403, body: 'api key' }
   let j
   try { j = JSON.parse(String(body ?? '')) } catch { return { status: 400, body: 'json' } }
-  const fila = normalizarSocio(j, datosGateway(h))
+  const esPareja = j && typeof j === 'object' && typeof j.nombre !== 'string' && (j.id !== undefined || j.node_id !== undefined)
+  const fila = esPareja ? normalizarPareja(j, h['x-peer-mac'], datosGateway(h)) : normalizarSocio(j, datosGateway(h))
   if (!fila) return { status: 400, body: 'trama' }
   await guardar(db, fila)
   return { status: 200, body: 'ok' }

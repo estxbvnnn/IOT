@@ -31,6 +31,8 @@
 #include <bearssl/bearssl.h>
 #include <DHT.h>
 #include <Wire.h>
+#include <WiFiClientSecure.h>
+#include <time.h>
 
 /* =====================================================================
    VERSION MULTIGRUPO (3.a evaluacion): igual que nodopruebasinyl69 + comunicacion ENTRE GRUPOS por MAC y clave publica.
@@ -96,8 +98,13 @@
 /* ------------------------------ CONFIGURACION ------------------------------ */
 /* NOMBRE_NODO: como se llamara ESTA placa en el dashboard. Cada grupo cambia SOLO esta linea: "grupo-1", "grupo-2", ...
    Letras, numeros, - y _ (max 40). Debe ser DISTINTO en cada placa. Vacio = "nodo-<id de la placa>" automatico (unico, pero sin sentido). */
-#define FIRMWARE_VERSION "cuarta-1"                      // lo ve el dashboard (campo firmware)
-#define NOMBRE_NODO     "INVERNADERO_3"                  // igual al nombre del directorio de Victor
+#define FIRMWARE_VERSION "cuarta-2-directo"                      // lo ve el dashboard (campo firmware)
+#if __has_include("config_local.h")
+  #include "config_local.h"                               // lo genera cargar-placas.ps1 (WiFi, API key, NOMBRE_NODO, PEER_MAC); no se sube a git
+#endif
+#ifndef NOMBRE_NODO
+  #define NOMBRE_NODO   "INVERNADERO_3"                  // nombre de ESTE invernadero en la pagina (letras, numeros, _ y -); cargar-placas.ps1 -Nombre lo cambia
+#endif
 
 /* PERFIL: un solo archivo para todas las placas (NO guarde copias dentro de esta carpeta: Arduino junta todos los .ino y falla).
    Es el diagrama del proyecto: los invernaderos (nodos) forman la malla, el CONCENTRADOR la oye y la une por USB con la Raspberry Pi.
@@ -107,9 +114,30 @@
          a la pasarela y devuelve la respuesta por la malla. No mide nada.
      2 = nodo con WiFi (respaldo, modo anterior): ademas de la radio, sube por HTTP a la pasarela si hay red. Necesita config_local.h. */
 #ifndef PERFIL
-  #define PERFIL        0                                // 0 = solo radio ESP-NOW (lo normal: habla con el concentrador de Victor y con el nuestro); 2 = con WiFi, solo para probar la pagina sin concentrador (usa config_local.h)
+  #define PERFIL        3                                // 3 = CUARTA ENTREGA (lo normal): NODO DIRECTO, una sola placa por invernadero: mide, sube por WiFi/HTTPS a la nube y habla con la pareja por ESP-NOW
 #endif
-#if PERFIL == 1
+#define NUBE_DIRECTA    0                                // 1 = sube por HTTPS directo al API de AWS (sin Raspberry ni concentrador); lo activa PERFIL 3
+#define PAREJA_ESPNOW   0                                // 1 = intercambia JSON plano con el invernadero pareja (formato de la 4.a entrega); lo activa PERFIL 3
+#if PERFIL == 3
+  /* CUARTA ENTREGA, nodo a nodo: esta placa es el invernadero COMPLETO (sensores + WiFi). Cada periodo:
+       1) sube su telemetria cifrada (rsa1) por HTTPS a la nube;
+       2) manda su JSON corto por ESP-NOW a la pareja (PEER_MAC; por defecto broadcast: lo oye cualquier placa con el formato del profe);
+       3) lo que oye de la pareja (JSON plano que empieza con '{') lo sube a la nube como un invernadero mas (/socio, con la MAC del paquete).
+     La malla cifrada de antes sigue activa por si otra placa nuestra necesita un relevo. No usa Raspberry Pi ni concentrador. */
+  #undef NUBE_DIRECTA
+  #define NUBE_DIRECTA    1
+  #undef PAREJA_ESPNOW
+  #define PAREJA_ESPNOW   1
+  #define MI_ID           NOMBRE_NODO
+  #define ROL_CONCENTRADOR 0
+  #define USAR_WIFI       1
+  #define FORZAR_RADIO    0
+  #define PERIODO_S       10
+  #undef SOCIOS_ACTIVO                                   // el multigrupo RSA-1024 de la 3.a evaluacion no se usa en este modo
+  #define SOCIOS_ACTIVO   0
+  #undef SOCIOS_RX
+  #define SOCIOS_RX       0
+#elif PERFIL == 1
   #define MI_ID           "concentrador"
   #define ROL_CONCENTRADOR 1
   #define USAR_WIFI       0
@@ -154,6 +182,23 @@
   #define CANAL_MALLA   6
 #endif
 #define CANAL           CANAL_MALLA
+/* NUBE DIRECTA (PERFIL 3): API de AWS por HTTPS. NUBE_API_KEY la pone cargar-placas.ps1 en config_local.h (nunca va a git). */
+#ifndef NUBE_HOST
+  #define NUBE_HOST     "9mlppczpl5.execute-api.us-east-1.amazonaws.com"
+#endif
+#ifndef NUBE_API_KEY
+  #define NUBE_API_KEY  "FALTA_API_KEY"
+#endif
+#define NUBE_VALIDAR_TLS 1                               // 1 = valida el certificado del API contra Amazon Root CA 1 (necesita la hora por NTP; sin hora cae a modo sin validar y avisa)
+#define NUBE_RX_BUF      6144                            // buffer TLS de entrada: la cadena de certificados de Amazon mide ~4 KB
+#if NUBE_DIRECTA
+  #include "ca_amazon.h"
+#endif
+/* PAREJA: MAC de la placa del otro invernadero. Por defecto broadcast (FF:..:FF): la oye cualquier placa. Con la MAC real es unicast y mas fiable:
+   cargar-placas.ps1 -MacPareja AA:BB:CC:DD:EE:FF la escribe en config_local.h. IMPORTANTE: las dos placas deben estar en el MISMO router/canal. */
+#ifndef PEER_MAC
+  #define PEER_MAC      {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+#endif
 
 /* MULTIGRUPO: nombre (en el directorio) del concentrador de ESTE grupo: a ese no se le manda el formato de la calculadora porque
    mis datos ya llegan a el por la malla propia. Vacio = se le manda tambien (funciona, pero duplica trafico). */
@@ -163,7 +208,9 @@
 // #define MAC_SUPLANTADA {0xA4, 0xCF, 0x12, 0xFE, 0xF2, 0xCC} */
 /* Esta placa NO es la original (98:F4:AB:F6:60:5E): se presenta con la MAC de [3] INVERNADERO_3 del directorio de Victor (su clave privada es la de clave_privada_nodo.h).
    Con la placa original (FC:F5:C4:AA:64:90) borre o comente la linea de abajo. NUNCA dos placas encendidas con la misma MAC. */
+#if PERFIL != 3                                  /* nodo directo (PERFIL 3): cada placa usa SU MAC real (no hay directorio que la exija); la lee cargar-placas.ps1 */
 #define MAC_SUPLANTADA {0xFC, 0xF5, 0xC4, 0xAA, 0x64, 0x90}
+#endif
 /* A quien envia mis lecturas en el formato de la calculadora:  1 = solo a los concentradores de los demas (como el firmware de Victor),
    2 = a TODAS las demas placas del directorio (los nodos receptores las reenvian a su concentrador). */
 #define SOCIOS_DESTINOS 2   /* 2: tambien a los nodos de los otros grupos (INVERNADERO_1/2, CONC_GRUPO4), no solo al CONCENTRADOR de Victor */
@@ -442,7 +489,21 @@ static char* abrirRespuesta(uint8_t* m, size_t n) {
 
 /* <<< BASE */
 /* ------------------------------ Radio ------------------------------ */
+#if PAREJA_ESPNOW
+#define PAR_N   3
+#define PAR_MAX 250                                             // maximo de un frame ESP-NOW
+struct ParItem { volatile bool lleno; uint8_t mac[6]; uint8_t len; char j[PAR_MAX + 1]; };
+static ParItem par_q[PAR_N];                                    // JSON plano de la pareja: lo llena el callback, lo vacia atenderPareja()
+static uint32_t pareja_vista_ms = 0;                            // ultima vez que se oyo a la pareja (cuenta como vecino durante 60 s)
+static uint32_t pareja_rx = 0, pareja_tx = 0;
+#endif
 static void alRecibir(uint8_t* mac, uint8_t* d, uint8_t len) {  // callback del SDK: solo copia / encola
+#if PAREJA_ESPNOW
+  if (len > 8 && len <= PAR_MAX && d[0] == '{') {               // JSON plano (la malla cifrada empieza con MAGIA 0xE6, nunca con '{')
+    for (uint8_t k = 0; k < PAR_N; k++) if (!par_q[k].lleno) { memcpy(par_q[k].mac, mac, 6); memcpy(par_q[k].j, d, len); par_q[k].j[len] = 0; par_q[k].len = len; par_q[k].lleno = true; break; }
+    return;
+  }
+#endif
   (void)mac;
 #if SOCIOS_RX
   /* Paquete de OTRO GRUPO (formato de la calculadora) dirigido a mi MAC: solo se copia; lo abre atenderSocios() en el bucle. */
@@ -552,6 +613,9 @@ static void enviarHola() {
 static void fijarCanalRadio(uint8_t c) {
   canal = c;
   esp_now_set_peer_channel(BCAST, canal);
+#if PAREJA_ESPNOW
+  { uint8_t pm[6] = PEER_MAC; if (memcmp(pm, BCAST, 6) != 0) esp_now_set_peer_channel(pm, canal); }
+#endif
 }
 static uint8_t canal_router = 0;                                // canal del router si ya se vio en un escaneo (0 = aun no se sabe)
 static void conectarWifi(uint32_t ms) {
@@ -583,10 +647,72 @@ static void conectarWifi(uint32_t ms) {
 }
 #endif
 
+#if NUBE_DIRECTA
+static uint32_t nube_ok = 0, nube_err = 0;
+static int      nube_ult = 0;                                   // ultimo codigo HTTP (<= 0: sin conexion / TLS)
+static const char* nube_peer_mac = nullptr;                    // si no es nulo se manda como cabecera X-Peer-MAC (MAC de la pareja)
+static BearSSL::X509List nube_ca;
+static BearSSL::Session  nube_sesion;                           // reanuda la sesion TLS: el siguiente POST se ahorra el apreton de manos
+static bool nube_hora_pedida = false, nube_ca_lista = false, nube_aviso_hora = false;
+static void nubeHora() {                                        // se llama desde loop(): pide la hora a NTP una vez que hay WiFi
+  if (!nube_hora_pedida && WiFi.status() == WL_CONNECTED) { configTime(0, 0, "pool.ntp.org", "time.google.com"); nube_hora_pedida = true; }
+}
+/* POST HTTPS al API de AWS. `uri` empieza con "/". La respuesta (texto) queda en `out`. Devuelve el codigo HTTP (<= 0: error de red/TLS). */
+static int postNube(const char* uri, const char* ctype, const uint8_t* body, size_t n, const char* via, int saltos, char* out, size_t cap, size_t* nout) {
+  *nout = 0;
+  if (WiFi.status() != WL_CONNECTED) return -1;
+  BearSSL::WiFiClientSecure cli;
+  const time_t ahora = time(nullptr);
+  if (NUBE_VALIDAR_TLS && ahora > 1700000000) {
+    if (!nube_ca_lista) { nube_ca.append(CA_AMAZON_ROOT_1); nube_ca_lista = true; }
+    cli.setTrustAnchors(&nube_ca);
+    cli.setX509Time(ahora);
+  } else {
+    if (NUBE_VALIDAR_TLS && !nube_aviso_hora) { nube_aviso_hora = true; Serial.println("   NUBE: aun sin hora (NTP): esta vez NO valido el certificado del API (el mensaje igual va cifrado de extremo a extremo)"); }
+    cli.setInsecure();
+  }
+  cli.setSession(&nube_sesion);
+  cli.setBufferSizes(NUBE_RX_BUF, 1024);
+  cli.setTimeout(8000);
+  int res = -1;
+  for (uint8_t vez = 0; vez < 2; vez++) {                         // un 5xx de la nube (arranque en frio de la Lambda) se reintenta UNA vez
+    HTTPClient http;
+    if (!http.begin(cli, NUBE_HOST, 443, uri, true)) return -1;
+    http.setTimeout(8000);
+    http.addHeader("Content-Type", ctype);
+    http.addHeader("x-api-key", NUBE_API_KEY);
+    http.addHeader("X-GW-RSSI", String((int)WiFi.RSSI()));
+    http.addHeader("X-GW-Canal", String((int)WiFi.channel()));
+    if (nube_peer_mac) http.addHeader("X-Peer-MAC", nube_peer_mac);
+    if (via) { http.addHeader("X-Via", via); http.addHeader("X-Saltos", String(saltos)); }
+    const int code = http.POST((uint8_t*)body, n);
+    res = code;
+    if (code > 0) {
+      String r = http.getString();
+      if (r.length() < cap) { memcpy(out, r.c_str(), r.length() + 1); *nout = r.length(); }
+      else res = -3;
+    } else {
+      char e[96] = "";
+      cli.getLastSSLError(e, sizeof(e));
+      Serial.printf("   NUBE: error %d (%s)%s%s | heap libre %lu\n", code, HTTPClient::errorToString(code).c_str(), e[0] ? " | TLS: " : "", e, (unsigned long)ESP.getFreeHeap());
+    }
+    http.end();
+    if (res >= 500 && res < 600 && vez == 0) { Serial.printf("   NUBE: HTTP %d, reintento una vez\n", res); delay(600); *nout = 0; continue; }
+    break;
+  }
+  nube_ult = res;
+  if (res == 200) nube_ok++; else nube_err++;
+  return res;
+}
+#endif
+
 /* POST de una carga "rsa1:..." a la pasarela (/relay/nodo-<id>). `via`/`saltos` solo si la sube un relevo en nombre de otro.
    La respuesta queda en `out` (NUL-terminada). Devuelve el codigo HTTP (<= 0: sin conexion). */
 static int postServidor(uint32_t id, const uint8_t* msg, size_t n, const char* via, int saltos, char* out, size_t cap, size_t* nout) {
   *nout = 0;
+#if NUBE_DIRECTA
+  { char uri[32]; snprintf(uri, sizeof(uri), "/relay/nodo-%06x", (unsigned)id); return postNube(uri, "text/plain", msg, n, via, saltos, out, cap, nout); }
+#endif
   WiFiClient cli;
   HTTPClient http;
   char uri[32];
@@ -1041,6 +1167,60 @@ static size_t armarJson(char* out, size_t cap) {
   return agregarAcks(out, largo, cap);
 }
 
+#if PAREJA_ESPNOW
+/* JSON corto (<= 250 B) del formato de la 4.a entrega: {id,t,h,s,v,i,p,fh,hf,cpu,up,seq,ch,nb,fw,rssi,b,ver}. Voltaje/corriente/potencia ESTIMADOS (igual que armarJson). */
+static size_t armarJsonPareja(char* out, size_t cap) {
+  bool conc = false;
+  unsigned nvec = contarVecinos(&conc);
+  if (pareja_vista_ms && (uint32_t)(millis() - pareja_vista_ms) < 60000UL) nvec++;       // la pareja cuenta como vecino
+  char s_t[12], s_h[12];
+  const bool dht_ok = u_hay && u_dht_ok;
+  if (dht_ok) { snprintf(s_t, sizeof(s_t), "%.1f", (double)u_t); snprintf(s_h, sizeof(s_h), "%.1f", (double)u_h); }
+  else        { strcpy(s_t, "null"); strcpy(s_h, "null"); }
+  const float volt = 3.30f;
+  const float ma = 72.0f + (bomba ? 68.0f : 0.0f) + (float)(RANDOM_REG32 % 90) / 10.0f;
+  const int rssi = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : -100;
+  return snprintf(out, cap,
+      "{\"id\":\"%s\",\"t\":%s,\"h\":%s,\"s\":\"%s\",\"v\":%.2f,\"i\":%.1f,\"p\":%.1f,\"fh\":%lu,\"hf\":%u,\"cpu\":%u,\"up\":%lu,\"seq\":%lu,\"ch\":%u,\"nb\":%u,\"fw\":%lu,\"rssi\":%d,\"b\":\"%08lx\",\"ver\":\"%s\"}",
+      mi_nombre, s_t, s_h, dht_ok ? "OK" : "ERR", (double)volt, (double)ma, (double)(volt * ma), (unsigned long)ESP.getFreeHeap(), (unsigned)ESP.getHeapFragmentation(),
+      (unsigned)ESP.getCpuFreqMHz(), (unsigned long)(millis() / 1000), (unsigned long)envios, (unsigned)canal, nvec, (unsigned long)reenviados, rssi, (unsigned long)boot_id, FIRMWARE_VERSION);
+}
+
+static void enviarAPareja() {
+  static char j[PAR_MAX + 6];
+  const size_t n = armarJsonPareja(j, sizeof(j));
+  if (n == 0 || n > PAR_MAX) { Serial.printf("   PAREJA: mi JSON mide %u B (maximo %d): no lo envio\n", (unsigned)n, (int)PAR_MAX); return; }
+  uint8_t dest[6] = PEER_MAC;
+  const int r = esp_now_send(dest, (uint8_t*)j, (int)n);
+  pareja_tx++;
+  Serial.printf("   PAREJA >> %s %u B (%s)%s\n", memcmp(dest, BCAST, 6) == 0 ? "broadcast" : "unicast", (unsigned)n, r == 0 ? "enviado" : "ERROR de radio", r == 0 ? "" : " revise que el canal sea el del router");
+}
+
+/* Lo que mando la pareja (ya encolado por el callback): se sube a la nube como un invernadero mas (/socio, MAC = la del paquete). */
+static void atenderPareja() {
+  for (uint8_t k = 0; k < PAR_N; k++) {
+    if (!par_q[k].lleno) continue;
+    static char j[PAR_MAX + 1];
+    uint8_t mac[6];
+    memcpy(mac, par_q[k].mac, 6);
+    const size_t n = par_q[k].len;
+    memcpy(j, par_q[k].j, n + 1);
+    par_q[k].lleno = false;
+    pareja_vista_ms = millis(); if (!pareja_vista_ms) pareja_vista_ms = 1;
+    pareja_rx++;
+    char macs[18];
+    snprintf(macs, sizeof(macs), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    if (!puede_subir) { Serial.printf("<< PAREJA %s: %.70s... (sin red: no la subo)\n", macs, j); continue; }
+    nube_peer_mac = macs;
+    size_t nr = 0;
+    const int code = postNube("/socio/pareja", "application/json", (const uint8_t*)j, n, nullptr, 0, repl, sizeof(repl), &nr);
+    nube_peer_mac = nullptr;
+    if (code == 200) reenviados++;                                // cuenta como mensaje reenviado a la nube
+    Serial.printf("<< PAREJA %s: %.70s... -> nube HTTP %d\n", macs, j, code);
+  }
+}
+#endif
+
 static void mostrarRespuesta(char* texto, const char* origen) {
   if (!texto) { Serial.printf("<< respuesta de %s RECHAZADA (etiqueta invalida)\n", origen); return; }
   procesarRespuestaServidor(texto);                              // aplica cfg y ejecuta las ordenes del dashboard (antes de partir el texto)
@@ -1345,7 +1525,7 @@ void setup() {
   rngIniciar();
   snprintf(tema_tx_propio, sizeof(tema_tx_propio), "invernadero/nodo-%06x/tx", (unsigned)mi_id);
   snprintf(tema_rx_propio, sizeof(tema_rx_propio), "invernadero/nodo-%06x/rx", (unsigned)mi_id);
-  Serial.printf("\n\n=== Malla ESP-NOW · %s ===\n", ROL_CONCENTRADOR ? "CONCENTRADOR (puente USB con la Pi)" : (USAR_WIFI ? "nodo con WiFi (respaldo)" : "nodo de invernadero (solo radio)"));
+  Serial.printf("\n\n=== Malla ESP-NOW · %s ===\n", ROL_CONCENTRADOR ? "CONCENTRADOR (puente USB con la Pi)" : (NUBE_DIRECTA ? "NODO DIRECTO a la nube (WiFi + ESP-NOW con la pareja)" : (USAR_WIFI ? "nodo con WiFi (respaldo)" : "nodo de invernadero (solo radio)")));
   iniciarFlujo();
 #if !ROL_CONCENTRADOR
   iniciarSensores();                                            // el concentrador no mide: no toca esos pines
@@ -1366,6 +1546,10 @@ void setup() {
   esp_now_add_peer(BCAST, ESP_NOW_ROLE_COMBO, canal, nullptr, 0);
   esp_now_register_recv_cb(alRecibir);
   esp_now_register_send_cb(alEnviar);
+#if PAREJA_ESPNOW
+  { uint8_t pm[6] = PEER_MAC; if (memcmp(pm, BCAST, 6) != 0) esp_now_add_peer(pm, ESP_NOW_ROLE_COMBO, canal, nullptr, 0);
+    Serial.printf("PAREJA: %s (JSON plano por ESP-NOW; ambas placas en el mismo router/canal)\n", memcmp(pm, BCAST, 6) == 0 ? "broadcast (la oye cualquier placa)" : "unicast a la MAC configurada"); }
+#endif
   WiFi.macAddress(miMAC);
 #if SOCIOS_ACTIVO
   for (int i = 0; i < TOTAL_NODOS_MESH; i++) {                  // ESP-NOW unicast exige registrar a cada vecino por su MAC
@@ -1425,6 +1609,12 @@ void loop() {
 #if SOCIOS_RX
   atenderSocios();
 #endif
+#if NUBE_DIRECTA
+  nubeHora();
+#endif
+#if PAREJA_ESPNOW
+  atenderPareja();
+#endif
   atenderReenvios();
   if ((uint32_t)(millis() - t_hola) >= HOLA_MS) { t_hola = millis(); enviarHola(); }
 
@@ -1435,6 +1625,9 @@ void loop() {
   if (cfg_interval_s > 0 && srv_ok && !esperando && (uint32_t)(millis() - t_envio) >= cfg_interval_s * 1000UL) {
     t_envio = millis();
     enviarDato();
+#if PAREJA_ESPNOW
+    enviarAPareja();
+#endif
 #if SOCIOS_ACTIVO && !ROL_CONCENTRADOR
     enviarASocios();                                            // ademas, mis lecturas a los otros grupos (formato de la calculadora)
 #endif

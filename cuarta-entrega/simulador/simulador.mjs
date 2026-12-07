@@ -4,7 +4,7 @@
 //   nodo de otro grupo (INVERNADERO_1) --> concentrador abre por radio --> POST /socio/<nombre> (JSON)
 //
 // Genera el MISMO mensaje que el firmware (nodo.ino, armarJson) y verifica la respuesta cifrada como lo hace el nodo.
-// Uso:   node simulador/simulador.mjs [--intervalo 10] [--duracion 0] [--sin-socio] [--nodos 1]
+// Uso:   node simulador/simulador.mjs [--intervalo 10] [--duracion 0] [--sin-socio] [--nodos 1] [--socio-viejo (formato de la 3.a eval.)]
 //                                     [--caer INVERNADERO_3:60]  (ese nodo deja de transmitir a los 60 s: sale «Sin comunicacion»)
 //                                     [--volver INVERNADERO_3:120] [--bomba INVERNADERO_3:30]  (a los 30 s riega 20 s: sube corriente/potencia)
 // Lee cuarta-entrega/.nube.env (API_KEY, URL_BASE) o las variables de entorno API_KEY y URL_BASE. Clave publica: nube/public.pem.
@@ -98,6 +98,14 @@ ${JSON.stringify(json)}`, `invernadero/${id}/tx`)
 `); log(`${s.nombre} (otro grupo) seq ${s.seq}: @RX emitido`); return
   }
   const t0 = Date.now()
+  if (!flag('--socio-viejo')) {   // NODO A NODO (4.a entrega): la pareja manda su JSON plano corto por ESP-NOW y NUESTRA placa lo sube a /socio/pareja con la MAC del paquete
+    const j = { id: s.nombre, t: +s.temp.toFixed(1), h: +s.hum.toFixed(1), s: 'OK', v: 3.3, i: +(80 + rnd(0, 6)).toFixed(1), p: 0, fh: 31000 + Math.round(rnd(-300, 300)), hf: 8, cpu: 80, up: s.seq * Number(val('--intervalo', 10)), seq: s.seq, ch: 6, nb: 1, fw: s.seq, rssi: gwRssi, b: 'B-SIM-0001', ver: 'v4.0-esp8266-direct' }
+    j.p = +(j.v * j.i).toFixed(1)
+    const rp = await fetch(`${env.URL_BASE}/socio/pareja`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': env.API_KEY, 'x-peer-mac': s.mac, 'x-gw-rssi': String(gwRssi), 'x-gw-canal': '6' }, body: JSON.stringify(j) })
+    s.ok += rp.status === 200 ? 1 : 0; s.err += rp.status === 200 ? 0 : 1
+    log(`${s.nombre.padEnd(14)} seq ${String(s.seq).padStart(4)} · ${s.temp.toFixed(1)} °C · ${s.hum.toFixed(1)} % · (pareja por ESP-NOW, JSON plano ${JSON.stringify(j).length} B) -> HTTP ${rp.status} (${Date.now() - t0} ms)`)
+    return
+  }
   const r = await fetch(`${env.URL_BASE}/socio/${s.nombre}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': env.API_KEY, 'x-gw-rssi': String(gwRssi), 'x-gw-canal': '6' },
     body: JSON.stringify({ nombre: s.nombre, mac: s.mac, seq: s.seq, temp: +s.temp.toFixed(1), hum: +s.hum.toFixed(1), suelo_pct: +s.suelo.toFixed(1), bomba: 0 }) })
   s.ok += r.status === 200 ? 1 : 0; s.err += r.status === 200 ? 0 : 1

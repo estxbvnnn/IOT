@@ -2,9 +2,10 @@
 #  CUARTA ENTREGA - cargar el firmware en las placas (concentrador y nodo)        [archivo solo ASCII a proposito: PowerShell 5.1]
 #
 #  Uso (desde esta carpeta, con UNA placa conectada por USB a la vez):
-#    .\cargar-placas.ps1 -Placa Concentrador -Ssid "NombreWiFi" -Clave "clave"
+#    .\cargar-placas.ps1 -Ssid "NombreWiFi" -Clave "clave"      (NODO DIRECTO, el de la 4.a entrega: una placa por invernadero, sube a la nube por WiFi y habla con la pareja)
+#    .\cargar-placas.ps1 -Ssid "WiFi" -Clave "clave" -Nombre INVERNADERO_2 -MacPareja AA:BB:CC:DD:EE:FF
+#    (modo anterior con 2 placas)  .\cargar-placas.ps1 -Placa Concentrador -Ssid "NombreWiFi" -Clave "clave"
 #    .\cargar-placas.ps1 -Placa ConcentradorUSB          (RESPALDO con la Raspberry Pi: el concentrador no usa WiFi, sube por USB a la Pi; ver desplegar-pi-cuarta.ps1)
-#    .\cargar-placas.ps1 -Placa Nodo                      (el nodo no usa WiFi: solo radio ESP-NOW)
 #    .\cargar-placas.ps1 -Placa Concentrador -Monitor     (despues de grabar muestra la salida serie 60 s)
 #    .\cargar-placas.ps1 -Placa Ambas -SoloCompilar       (compila sin grabar: sirve para comprobar que todo esta bien)
 #
@@ -13,7 +14,9 @@
 #  no es la esperada, (5) graba. Si el COM no se detecta solo, use -Puerto COM6.
 # =====================================================================
 param(
-  [ValidateSet('Concentrador', 'ConcentradorUSB', 'Nodo', 'Ambas')][string]$Placa = 'Concentrador',
+  [ValidateSet('Nodo', 'Concentrador', 'ConcentradorUSB', 'Ambas')][string]$Placa = 'Nodo',
+  [string]$Nombre,                 # nombre de este invernadero en la pagina (ej. INVERNADERO_2); por defecto INVERNADERO_3
+  [string]$MacPareja,              # MAC de la placa pareja (AA:BB:CC:DD:EE:FF); sin ella se manda por broadcast (tambien funciona)
   [string]$Ssid,
   [string]$Clave,
   [string]$Puerto,
@@ -21,10 +24,12 @@ param(
   [switch]$SoloCompilar,
   [switch]$Monitor
 )
+$nombreInv = $Nombre                    # copia: las funciones tienen su propio $nombre y PowerShell no distingue mayusculas
+$macPar = $MacPareja
 $ErrorActionPreference = 'Continue'      # con 'Stop' PowerShell 5.1 trata el stderr de arduino-cli como error
 $raiz = Split-Path -Parent $MyInvocation.MyCommand.Path
 $fw = Join-Path $raiz 'firmware'
-$MAC_ESPERADA = @{ Concentrador = 'A4:CF:12:FE:F2:CC'; Nodo = 'FC:F5:C4:AA:64:90' }
+$MAC_ESPERADA = @{ Concentrador = 'A4:CF:12:FE:F2:CC'; Nodo = '' }      # el nodo directo usa la MAC real de su placa
 
 function Info($m) { Write-Host "[cargar] $m" -ForegroundColor Cyan }
 function Aviso($m) { Write-Host "[AVISO] $m" -ForegroundColor Yellow }
@@ -49,7 +54,9 @@ if (-not $cfgNube['API_KEY'] -or -not $cfgNube['URL_BASE']) { Falla "$envFile de
 $nubeHost = ([uri]$cfgNube['URL_BASE']).Host
 
 # ---------- WiFi y canal
-$necesitaWifi = ($Placa -eq 'Concentrador' -or $Placa -eq 'Ambas')
+$necesitaWifi = ($Placa -eq 'Concentrador' -or $Placa -eq 'Ambas' -or $Placa -eq 'Nodo')
+if ($Nombre -and $Nombre -notmatch '^[A-Za-z0-9_-]{1,24}$') { Falla "-Nombre solo admite letras, numeros, _ y - (maximo 24: el JSON a la pareja debe caber en 250 B)." }
+if ($MacPareja -and $MacPareja -notmatch '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$') { Falla "-MacPareja debe ser AA:BB:CC:DD:EE:FF" }
 if ($necesitaWifi -and -not $SoloCompilar -and -not $Ssid) { $Ssid = Read-Host 'Nombre del WiFi (red de 2,4 GHz)' }
 if ($necesitaWifi -and -not $SoloCompilar -and -not $Clave) { $Clave = Read-Host 'Clave del WiFi' }
 if (-not $Ssid) { $Ssid = 'TU_WIFI'; $Clave = 'TU_CLAVE' }
@@ -73,12 +80,15 @@ if ($Canal -ne 6) { Aviso "El canal no es 6: el nodo y el concentrador de ESTA e
 function Escribir-Config([string]$dir) {
   $lineas = @(
     '// Generado por cargar-placas.ps1 (NO se sube a git)',
+    '#pragma once',
     ('#define WIFI_SSID      "{0}"' -f $Ssid.Replace('"', '\"')),
     ('#define WIFI_PASS      "{0}"' -f $Clave.Replace('"', '\"')),
     ('#define NUBE_HOST      "{0}"' -f $nubeHost),
     ('#define NUBE_API_KEY   "{0}"' -f $cfgNube['API_KEY'])
   )
   if ($Canal -ne 6) { $lineas += ('#define CANAL_MALLA    {0}' -f $Canal) }
+  if ($nombreInv -and $dir -like '*nodo*') { $lineas += ('#define NOMBRE_NODO    "{0}"' -f $nombreInv) }
+  if ($macPar -and $dir -like '*nodo*') { $lineas += ('#define PEER_MAC       {{{0}}}' -f ((($macPar.Split(':')) | ForEach-Object { '0x' + $_.ToUpper() }) -join ', ')) }
   [System.IO.File]::WriteAllText((Join-Path $dir 'config_local.h'), (($lineas -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 }
 
@@ -116,7 +126,7 @@ function Cargar([string]$nombre, [string]$esperada) {
   $mac = Leer-Mac $com
   if ($mac) {
     Info "MAC de la placa: $mac"
-    if ($mac -ne $esperada) { Aviso "Se esperaba $esperada para el $nombre. Si esta placa es otra, el directorio de Victor no la reconocera (la comunicacion con otros grupos se apaga; con la nube igual funciona)." }
+    if ($esperada -and $mac -ne $esperada) { Aviso "Se esperaba $esperada para el $nombre. Si esta placa es otra, el directorio de Victor no la reconocera (la comunicacion con otros grupos se apaga; con la nube igual funciona)." }
   } else { Aviso "No pude leer la MAC (monitor serie del IDE abierto? placa sin energia? cable solo de carga?)." }
   Info "Grabando $nombre en $com (no desconecte, ~30 s) ..."
   & $cli upload --fqbn "$FQBN`:baud=115200" -p $com --input-dir $bin 2>&1 | ForEach-Object { if ($_ -match 'rror|Writing|Hash|Leaving|Hard reset|%') { Write-Host "   $_" } }
